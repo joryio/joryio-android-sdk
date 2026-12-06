@@ -49,3 +49,69 @@ internal data class InAppFormSubmitResponse(
     @SerializedName("reason")
     val reason: String? = null,
 )
+
+// ── Game blocks (BACKLOG D586) ──────────────────────────────────────────────
+
+/**
+ * A play of a message's game block: the server draws the prize. The
+ * campaign, variant and person are the DELIVERY TOKEN's (the message the
+ * server served); the identity fields are there for SDK Authentication.
+ */
+internal data class InAppGamePlayRequest(
+    @SerializedName("deliveryToken")
+    val deliveryToken: String,
+
+    @SerializedName("gameId")
+    val gameId: String,
+
+    /** One per message document: a retry of the same play answers the same prize. */
+    @SerializedName("playId")
+    val playId: String,
+
+    /**
+     * For logs only (the token names what is played). A placement item's play
+     * leaves it out (null, omitted): its id is not always a campaign id - a
+     * journey item's is longer than the route takes - exactly as the web SDK's
+     * placement frame does.
+     */
+    @SerializedName("campaignId")
+    val campaignId: String?,
+
+    @SerializedName("userId")
+    val userId: String?,
+
+    @SerializedName("anonymousId")
+    val anonymousId: String,
+)
+
+/** The server's draw, handed to the message's runtime as is. */
+internal data class InAppGamePlayResponse(
+    @SerializedName("ok")
+    val ok: Boolean,
+
+    @SerializedName("playId")
+    val playId: String? = null,
+
+    @SerializedName("prizeId")
+    val prizeId: String? = null,
+
+    /** The prize's index: the segment the wheel stops on. */
+    @SerializedName("segment")
+    val segment: Int? = null,
+
+    @SerializedName("win")
+    val win: Boolean? = null,
+
+    @SerializedName("code")
+    val code: String? = null,
+
+    @SerializedName("alreadyPlayed")
+    val alreadyPlayed: Boolean? = null,
+
+    /** sold_out, play_id_taken, not_available, expired, busy, invalid; network and unavailable on the device. */
+    @SerializedName("reason")
+    val reason: String? = null,
+
+    @SerializedName("message")
+    val message: String? = null,
+)

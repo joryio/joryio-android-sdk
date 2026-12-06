@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.0 - 2026-12-06
+
+### Added
+
+- **Countdown blocks** in HTML in-app messages and `PlacementView` items (needs `allowHtmlJsInAppMessages`). A block ends at a fixed time, or a set time after the person first sees it. The SDK updates it every second and, when time is up, hides the block, shows its "ended" text or closes the message, as set in the editor. For a countdown that starts on first view, the first-seen time is kept in the app's own storage - the SharedPreferences file `io.joryio.sdk.countdown`, at most 200 blocks, the oldest dropped first - until the app's data is cleared, so the person sees the same deadline every time. Older SDK versions show the message without the block - never with frozen digits.
+- **Game blocks** - spin the wheel, scratch card, pick a gift and mystery discount - in in-app messages, journey in-app steps and `PlacementView` items (needs `allowHtmlJsInAppMessages`). The prize, the wheel's segment and any coupon code come from the server, never from the message. A game that is sold out, ended, not available, not eligible or over its play limit shows the message's own text and disables the play button. With the switch off nothing changes. New for apps that draw messages or placements themselves: `Joryio.playInAppGame(campaignId, gameId, playId, onResult)` (answers JSON, never throws), `PlacementItem.playGame(gameId, playId, onResult)`, and `Joryio.setPlacementCapabilities(list)` to declare whether your own placement UI plays games (`null` = the SDK's views).
+- **Embeds** in in-app messages and `PlacementView` items: an `<iframe>` from YouTube (including youtube-nocookie), Vimeo, Wistia, Loom, Spotify or Google Maps plays inside the message, and the player's full-screen button works (back, the player itself, or the message closing ends it).
+- **Custom code, opt-in**: new `JoryioConfig.allowCustomScriptsInAppMessages` (default `false`, needs `allowHtmlJsInAppMessages`). With it on, a message or placement item that was saved with custom code runs its own scripts; it may connect to and embed any https address, with third-party cookies off. `PlacementContent.customCode` tells you which items carry custom code. The JavaScript bridge now answers only the message itself, so a frame inside a message cannot call it.
+- `JoryioPlacementVisibility` in `joryio-android-ui`: viewability for a placement item your app draws itself from `getPlacements`. `JoryioPlacementVisibility.track(item, view)` calls `item.markDisplayed()` once at least half of the view has been on screen for one second with the window focused - the same rule `PlacementView` and `CardFeedView` use - following scroll, layout and attach/detach by itself. In Compose (`joryio-android-compose`): `Modifier.joryioPlacementVisibility(item)`. `track(placement, view)` reports a held-out person's empty spot; `cancel()` stops tracking early (for example a RecyclerView row bound to another item).
+
+### Fixed
+
+- `identify()` of a different user without `reset()` (and the first `identify()` of an anonymous install) now re-registers the stored push token under the new user, as iOS does. Before, a switch from user A to user B could leave A's pushes arriving on the device B signed in on.
+- `setAttributes`, `incrementAttribute` and `unsetAttribute` are safe to call from any thread. Before, a call from another thread (the React Native and Unity bridges use their own) could break the in-app sync with a `ConcurrentModificationException` or lose an increment.
+- On Android 6 (API 23), an embedded player navigating inside its own frame is no longer cancelled.
+
 ## 1.4.0 - 2026-11-18
 
 Fixed (1.4.0-beta.16): an event tracked just before `optOut()` is handled the same way every time - dropped, unless a request carrying it had already started when `optOut()` was called. A flush that had read its batch from the queue before the opt-out still sent it, and an `optIn()` right after (a consent switch flipped twice) did not stop it either; the batch is now checked against the opt-out right before the request. Events tracked before `optOut()` and inserted after it were already discarded. The same rule on iOS, web and both bridges. No wire changes.

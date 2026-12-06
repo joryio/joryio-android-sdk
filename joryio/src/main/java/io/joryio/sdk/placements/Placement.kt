@@ -117,6 +117,13 @@ class PlacementContent(
     val closeButton: Boolean = false,
     val html: String? = null,
     val css: String? = null,
+    /**
+     * The server marked this HTML item as custom code (BACKLOG D590): it
+     * runs its own scripts only in a renderer with both
+     * allowHtmlJsInAppMessages and allowCustomScriptsInAppMessages on, and is
+     * served only to a placements request reporting `placements.script`.
+     */
+    val customCode: Boolean = false,
 )
 
 /** A product card of a recommendation placement item (D444 Phase 2b). Same names on all five SDKs. */
@@ -164,7 +171,34 @@ class PlacementItem internal constructor(
     fun markDismissed() {
         reporter?.dismiss(generation, placementKey, wire)
     }
+
+    /**
+     * Play a game block (`[data-jry-game]`) in this HTML item (BACKLOG D586).
+     * The SERVER draws the prize: the SDK posts the delivery token it was
+     * served with this item to `POST /v1/in-app/game-play`, as the web SDK's
+     * placement frame does. [playId] is your id for this play (8-64 of
+     * letters, digits, `-`, `_`, one per drawn item): a retry with the same
+     * one answers the same prize. [onResult] gets the answer as JSON
+     * (`{ ok, playId, prizeId, segment, win, code? }` or `{ ok: false, reason }`)
+     * - put `segment` / `win` / `code` onto the item the way the SDK's own
+     * renderer does. Never fails loudly: an error is an `ok: false` answer.
+     *
+     * PlacementView calls it for you. Call it when you draw HTML items
+     * yourself, and declare `placements.game` with
+     * `Joryio.setPlacementCapabilities` so the server serves you games at all.
+     */
+    fun playGame(gameId: String?, playId: String?, onResult: ((String) -> Unit)?) {
+        val r = reporter
+        if (r == null) {
+            onResult?.invoke(PLACEMENT_GAME_UNAVAILABLE)
+            return
+        }
+        r.playGame(generation, placementKey, wire, gameId, playId) { json -> onResult?.invoke(json) }
+    }
 }
+
+/** The answer to a play the device refuses before sending (no token, no consent, another person). */
+internal const val PLACEMENT_GAME_UNAVAILABLE = "{\"ok\":false,\"reason\":\"unavailable\"}"
 
 /** A placement as the server answered it for this person. */
 class Placement internal constructor(
@@ -226,6 +260,11 @@ internal interface PlacementReporter {
     fun report(generation: Int, key: String, item: PlacementItemWire, type: String, elementId: String?)
     fun dismiss(generation: Int, key: String, item: PlacementItemWire)
     fun reportControl(generation: Int, key: String)
+
+    /** A game block's play in this item (BACKLOG D586); answers the server's JSON. */
+    fun playGame(generation: Int, key: String, item: PlacementItemWire, gameId: String?, playId: String?, onResult: (String) -> Unit) {
+        onResult(PLACEMENT_GAME_UNAVAILABLE)
+    }
 }
 
 /**

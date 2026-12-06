@@ -47,4 +47,14 @@ class PresenterDiscoveryTest {
         val instance = ctor.newInstance(false, false)
         assertTrue(instance is InAppMessagePresenter)
     }
+
+    @Test
+    fun `the custom-code constructor base calls first exists too`() {
+        val cls = Class.forName(lookupName)
+        // (allowHtmlJsInAppMessages, allowCustomScriptsInAppMessages, debugEnabled)
+        val b = Boolean::class.javaPrimitiveType
+        val ctor = cls.getDeclaredConstructor(b, b, b)
+        ctor.isAccessible = true
+        assertTrue(ctor.newInstance(true, true, false) is InAppMessagePresenter)
+    }
 }

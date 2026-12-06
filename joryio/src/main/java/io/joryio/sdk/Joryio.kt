@@ -92,6 +92,7 @@ class Joryio private constructor(
      * in constructor scope.
      */
     private val allowHtmlJsInAppMessages: Boolean = config.allowHtmlJsInAppMessages
+    private val allowCustomScriptsInAppMessages: Boolean = config.allowCustomScriptsInAppMessages
     private val debugEnabled: Boolean = config.enableDebug
     /** Captured at init like [debugEnabled]: `config` is a constructor parameter, not a property. */
     private val sendImmediately: Boolean = config.sendImmediately
@@ -160,8 +161,16 @@ class Joryio private constructor(
      */
     private fun discoverInAppPresenter(): InAppMessagePresenter? = try {
         val cls = Class.forName("io.joryio.sdk.ui.DefaultInAppMessagePresenter")
-        cls.getDeclaredConstructor(Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
-            .newInstance(allowHtmlJsInAppMessages, debugEnabled) as InAppMessagePresenter
+        val bool = Boolean::class.javaPrimitiveType
+        // (html, customScripts, debug) since custom code; an older UI artifact
+        // has only (html, debug) - then custom-code messages render strict.
+        try {
+            cls.getDeclaredConstructor(bool, bool, bool)
+                .newInstance(allowHtmlJsInAppMessages, allowCustomScriptsInAppMessages, debugEnabled) as InAppMessagePresenter
+        } catch (e: NoSuchMethodException) {
+            cls.getDeclaredConstructor(bool, bool)
+                .newInstance(allowHtmlJsInAppMessages, debugEnabled) as InAppMessagePresenter
+        }
     } catch (e: ClassNotFoundException) {
         logger.debug("joryio-android-ui not on the classpath; in-app messages will not be displayed by the SDK")
         null
@@ -937,7 +946,8 @@ class Joryio private constructor(
             sessionManager = sessionManager,
             storage = storage,
             logger = logger,
-            allowHtmlJsInAppMessages = allowHtmlJsInAppMessages
+            allowHtmlJsInAppMessages = allowHtmlJsInAppMessages,
+            allowCustomScriptsInAppMessages = allowCustomScriptsInAppMessages,
         )
         inAppMessagingManager.canSend = { canSend() }
 
@@ -956,10 +966,7 @@ class Joryio private constructor(
             userId = { identityManager.getUserId() },
             anonymousId = { identityManager.getAnonymousId() },
             sessionId = { sessionManager.getSessionId() },
-            capabilities = {
-                if (allowHtmlJsInAppMessages) listOf("placements", "content.native", "content.data", "content.html")
-                else listOf("placements", "content.native", "content.data")
-            },
+            capabilities = { placementCapabilities() },
             postMain = { r -> Handler(Looper.getMainLooper()).post(r) },
             log = { logger.debug(it) },
             // "Show when" (D465): `seconds` counts on the time_on_screen clock;
@@ -967,6 +974,8 @@ class Joryio private constructor(
             screenClock = inAppMessagingManager.screenClock,
             deliverEvent = { queueManager.deliver(it) },
             isEventQueued = { queueManager.isQueued(it) },
+            // A placement item's game block (BACKLOG D586): the web SDK's body - no campaignId.
+            postGamePlay = { token, gameId, playId, onResult -> postGamePlay(token, gameId, playId, null, onResult) },
         )
         queueManager.afterFlush = { placementManager.onEventsFlushed() }
 
@@ -1543,6 +1552,12 @@ class Joryio private constructor(
             cardManager.invalidate(clearDeviceState = true)
             // Nor the flags; their unsent exposures go as them.
             flagsManager.onIdentityChanged()
+            // The stored push token is re-bound to the new person, as iOS does
+            // and reset() already did here (Scan 9, finding 3). Without it a
+            // switch A -> B without reset() left A's pushes landing on the
+            // device B signed in on until the next unrelated re-registration.
+            // Only on a change: the same user identified again sends nothing.
+            pushManager?.reregisterToken()
         }
     }
 
@@ -2962,6 +2977,79 @@ class Joryio private constructor(
     fun getPlacements(placementKeys: List<String>, callback: (Map<String, io.joryio.sdk.placements.Placement>) -> Unit) =
         placementManager.getPlacements(placementKeys, callback)
 
+    /**
+     * What the placements request says this app can draw (BACKLOG D586):
+     * `placements`, `content.native`, `content.data`; `content.html` with
+     * [JoryioConfig.allowHtmlJsInAppMessages]; and with it `placements.game`
+     * when the renderer plays game blocks - PlacementView does (it runs the
+     * item's HTML with JavaScript and the shared game runtime), unless the
+     * app declared otherwise with [setPlacementCapabilities]; and with
+     * [JoryioConfig.allowCustomScriptsInAppMessages] too, `placements.script`
+     * (BACKLOG D590): PlacementView runs a custom-code item's own scripts,
+     * unless the app declared a renderer that does not.
+     */
+    internal fun placementCapabilities(): List<String> {
+        if (!allowHtmlJsInAppMessages) return listOf("placements", "content.native", "content.data")
+        val caps = mutableListOf("placements", "content.native", "content.data", "content.html")
+        if (placementsPlayGames()) caps += "placements.game"
+        if (allowCustomScriptsInAppMessages && placementsRunScripts()) caps += "placements.script"
+        return caps
+    }
+
+    /** Declared by the app (null = not declared: PlacementView's own answer). */
+    @Volatile
+    private var placementHostCapabilities: List<String>? = null
+
+    private fun placementsPlayGames(): Boolean =
+        placementHostCapabilities?.contains("placements.game") ?: true
+
+    private fun placementsRunScripts(): Boolean =
+        placementHostCapabilities?.contains("placements.script") ?: true
+
+    /**
+     * Whether Joryio's placement views run an HTML item's script - the game
+     * runtime and its bridge, never the author's script (the CSP allows only
+     * the SDK's bootstrap). On with [JoryioConfig.allowHtmlJsInAppMessages],
+     * the same switch as HTML in-app messages. For Joryio's own views.
+     */
+    val placementViewsRunScript: Boolean get() = allowHtmlJsInAppMessages
+
+    /**
+     * Whether Joryio's placement views run a custom-code item's OWN scripts
+     * (BACKLOG D590): an item the server marked `customCode`, with both
+     * [JoryioConfig.allowHtmlJsInAppMessages] and
+     * [JoryioConfig.allowCustomScriptsInAppMessages] on. Such an item renders
+     * under the custom-code policy (the same as an in-app message's), with
+     * third-party cookies off and the per-document bridge key. Anything else
+     * keeps the strict policy (embeds only).
+     */
+    val placementViewsRunCustomCode: Boolean get() = allowHtmlJsInAppMessages && allowCustomScriptsInAppMessages
+
+    /**
+     * Declare what YOUR placement renderer can draw, when you draw items
+     * from [getPlacements] yourself (BACKLOG D586): `listOf("content.native",
+     * "placements.game")` when it plays game blocks through
+     * [io.joryio.sdk.placements.PlacementItem.playGame], `listOf("content.native")`
+     * when it does not. The server serves an item with a game only to a
+     * request that says `placements.game`, so declare it only if you play.
+     * Add `placements.script` only if your renderer runs a custom-code item's
+     * own scripts (BACKLOG D590); it is sent only with both
+     * [JoryioConfig.allowHtmlJsInAppMessages] and
+     * [JoryioConfig.allowCustomScriptsInAppMessages] on.
+     * Null or empty = not declared: the SDK describes its own PlacementView,
+     * which plays games whenever [JoryioConfig.allowHtmlJsInAppMessages] is on.
+     * A game item is HTML, so `placements.game` is sent only with that switch
+     * on. One answer for the whole app (one placements request serves every
+     * spot), so a PlacementView on screen follows it too. A change asks again
+     * for the placements on screen.
+     */
+    fun setPlacementCapabilities(capabilities: List<String>?) {
+        val declared = capabilities?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
+        val before = placementCapabilities()
+        placementHostCapabilities = declared
+        if (placementCapabilities() != before) placementManager.invalidate()
+    }
+
     /** [getPlacements] for coroutines. */
     suspend fun getPlacements(placementKeys: List<String>): Map<String, io.joryio.sdk.placements.Placement> =
         placementManager.getPlacements(placementKeys)
@@ -3149,6 +3237,11 @@ class Joryio private constructor(
                 val respond = meta["respond"] as? (String) -> Unit
                 submitInAppFormWithToken(campaign.id, values, campaign.formToken) { json -> respond?.invoke(json) }
             }
+            "game_play" -> {
+                @Suppress("UNCHECKED_CAST")
+                val respond = meta["respond"] as? (String) -> Unit
+                playInAppGameWithToken(campaign.id, meta["gameId"] as? String, meta["playId"] as? String, campaign.deliveryToken) { json -> respond?.invoke(json) }
+            }
             // A click keeps the name the message gave it (data-action, logClick, a
             // native button id); it used to be dropped here with the whole meta map.
             "clicked" -> reportInAppImpression(campaign.id, action, meta["action"] as? String, displayedFirst)
@@ -3202,6 +3295,71 @@ class Joryio private constructor(
                 onResult?.invoke(json)
             } catch (t: Throwable) {
                 logger.error("Form result callback threw: ${t.message}", t)
+            }
+        }
+    }
+
+    /**
+     * Play a game block inside an in-app message (BACKLOG D586): the server
+     * draws the prize - the message never does - and [onResult] gets its
+     * answer as JSON (`{ ok, playId, prizeId, segment, win, code? }` or
+     * `{ ok: false, reason }`), the shape the message's runtime animates to.
+     * [playId] is the message's id for this play (8-64 of letters, digits,
+     * `-`, `_`): a retry with the same one answers the same prize. For a
+     * host-rendered message (React Native, Unity); the SDK's own renderer
+     * calls it for you. Never fails loudly: an error is an `ok: false` answer.
+     */
+    fun playInAppGame(campaignId: String?, gameId: String?, playId: String?, onResult: ((String) -> Unit)?) =
+        playInAppGameWithToken(campaignId, gameId, playId, null, onResult)
+
+    internal fun playInAppGameWithToken(campaignId: String?, gameId: String?, playId: String?, deliveryToken: String?, onResult: ((String) -> Unit)?) {
+        val gson = io.joryio.sdk.network.WireJson.gson
+        fun answer(json: String) {
+            try {
+                onResult?.invoke(json)
+            } catch (t: Throwable) {
+                logger.error("Game result callback threw: ${t.message}", t)
+            }
+        }
+        val token = if (campaignId.isNullOrBlank()) null else deliveryToken ?: inAppMessagingManager.deliveryTokenFor(campaignId)
+        if (campaignId.isNullOrBlank() || gameId.isNullOrBlank() || playId.isNullOrBlank() || token == null || !canSend()) {
+            answer(gson.toJson(io.joryio.sdk.models.InAppGamePlayResponse(ok = false, reason = "unavailable")))
+            return
+        }
+        postGamePlay(token, gameId, playId, campaignId) { json -> answer(json) }
+    }
+
+    /**
+     * POST /v1/in-app/game-play (BACKLOG D586), for an in-app message's game
+     * and a placement item's (which sends no [campaignId]). Answers the
+     * server's JSON, or `{ ok: false, reason: "network" }`.
+     */
+    private fun postGamePlay(deliveryToken: String, gameId: String, playId: String, campaignId: String?, onResult: (String) -> Unit) {
+        val gson = io.joryio.sdk.network.WireJson.gson
+        if (!canSend()) {
+            onResult(gson.toJson(io.joryio.sdk.models.InAppGamePlayResponse(ok = false, reason = "unavailable")))
+            return
+        }
+        val request = io.joryio.sdk.models.InAppGamePlayRequest(
+            deliveryToken = deliveryToken,
+            gameId = gameId,
+            playId = playId,
+            campaignId = campaignId,
+            userId = identityManager.getUserId(),
+            anonymousId = identityManager.getAnonymousId(),
+        )
+        scope.launch {
+            val json = when (val result = networkClient.playInAppGame(request)) {
+                is NetworkResult.Success -> gson.toJson(result.data)
+                is NetworkResult.Error -> {
+                    logger.warn("Game play failed: ${result.message}")
+                    gson.toJson(io.joryio.sdk.models.InAppGamePlayResponse(ok = false, reason = "network"))
+                }
+            }
+            try {
+                onResult(json)
+            } catch (t: Throwable) {
+                logger.error("Game result callback threw: ${t.message}", t)
             }
         }
     }
@@ -4761,4 +4919,4 @@ class Joryio private constructor(
  * message (a form submitted, the push prompt asked for): before the display
  * dwell they report `displayed` first, like a click or a dismissal.
  */
-private val SEEN_BY_INTERACTION = setOf("form_submit", "push_permission")
+private val SEEN_BY_INTERACTION = setOf("form_submit", "game_play", "push_permission")

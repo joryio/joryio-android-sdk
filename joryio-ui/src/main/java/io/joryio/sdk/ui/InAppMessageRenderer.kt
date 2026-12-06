@@ -51,6 +51,12 @@ internal class InAppMessageRenderer(
      * (author script in it is blocked by the CSP; only the bridge runs).
      */
     private val allowHtmlJsInAppMessages: Boolean = false,
+    /**
+     * JoryioConfig.allowCustomScriptsInAppMessages: a message the server
+     * marked as containing custom code runs its scripts (customCsp). Only
+     * with [allowHtmlJsInAppMessages]; every other message stays strict.
+     */
+    private val allowCustomScriptsInAppMessages: Boolean = false,
 ) {
     /** Bridge object name. Must match the web SDK and the authored templates. */
     internal companion object {
@@ -83,6 +89,79 @@ internal class InAppMessageRenderer(
          */
         fun contentHeightPx(reportedCss: Int, density: Float, screenHeightPx: Int): Int =
             minOf(maxOf((reportedCss * density).toInt(), 1), (screenHeightPx * 0.9).toInt())
+
+        /**
+         * Game blocks (BACKLOG D586): the same script as the web SDK's
+         * inapp-game-script.ts, byte for byte (the backend parity suite
+         * checks). One copy on Android: the message bootstrap and
+         * PlacementView's both put this constant in their documents.
+         */
+        const val GAME_SCRIPT = """/*jry-game*/(function(){var R=document.documentElement,PID='';function pid(){if(!PID){var a='',c='abcdefghijklmnopqrstuvwxyz0123456789',i;try{var b=new Uint8Array(24);crypto.getRandomValues(b);for(i=0;i<b.length;i++)a+=c.charAt(b[i]%36)}catch(x){for(i=0;i<24;i++)a+=c.charAt(Math.floor(Math.random()*36))}PID='g'+a}return PID}function up(el,attr){while(el&&el.getAttribute&&!el.hasAttribute(attr))el=el.parentNode;return el&&el.getAttribute?el:null}function fail(why){var end=',sold_out,expired,not_available,not_eligible,limit_reached,'.indexOf(','+why+',')>=0;R.setAttribute('data-jry-game-state',end?'ended':'error');R.setAttribute('data-jry-game-error',why||'error');if(end){var b=document.querySelectorAll('[data-jry-game-play]');for(var k=0;k<b.length;k++){b[k].setAttribute('disabled','');b[k].setAttribute('aria-disabled','true')}}}document.addEventListener('click',function(e){var el=up(e.target,'data-jry-game-play');if(!el)return;var g=up(el,'data-jry-game');if(!g)return;e.preventDefault();var st=R.getAttribute('data-jry-game-state');if(st&&st!=='error')return;var pick=el.getAttribute('data-jry-game-pick');if(pick)R.setAttribute('data-jry-game-pick',pick);R.setAttribute('data-jry-game-state','playing');R.removeAttribute('data-jry-game-error');var ms=parseInt(g.getAttribute('data-jry-game-ms'),10)||0;var b=window.joryioBridge,p=null;try{p=b&&typeof b.playGame==='function'?b.playGame(g.getAttribute('data-jry-game'),pid()):null}catch(x){}if(!p||typeof p.then!=='function'){fail('unavailable');return}p.then(function(r){if(!r||!r.ok){fail(r&&r.reason);return}R.setAttribute('data-jry-game-segment',String(r.segment));R.setAttribute('data-jry-game-result',r.win?'win':'lose');if(r.prizeId)R.setAttribute('data-jry-game-prize',String(r.prizeId));var l=document.querySelectorAll('[data-jry-game-code]');for(var i=0;i<l.length;i++)l[i].textContent=r.code||'';setTimeout(function(){R.setAttribute('data-jry-game-state','done')},ms)},function(){fail('network')})},true)})();/*/jry-game*/"""
+
+        /**
+         * Countdown blocks (BACKLOG D613): the same script as the web SDK's
+         * inapp-countdown-script.ts, byte for byte (the backend parity suite
+         * checks). One copy on Android: the message bootstrap and
+         * PlacementView's both put it in their documents. An evergreen
+         * block's first-seen time comes from the bridge's `countdownSeen`
+         * ([CountdownSeenStore]): the message document has no storage.
+         */
+        const val COUNTDOWN_SCRIPT = """/*jry-countdown*/(function(){var M={},T=null;function seen(k,n){var b=window.joryioBridge,v;try{if(b&&typeof b.countdownSeen==='function'){v=Number(b.countdownSeen(k,n));if(v>0)return v}}catch(x){}try{var s=window.localStorage,i='jry-cd:'+k;v=Number(s.getItem(i));if(v>0)return v;s.setItem(i,String(n));return n}catch(x){}if(!M[k])M[k]=n;return M[k]}function q(e,s){return e.querySelector(s)}function show(e,on){if(e)e.style.display=on?'':'none'}function p2(n){return n<10?'0'+n:String(n)}function endOf(el,now){var e=Date.parse(el.getAttribute('data-jry-cd-end')||'');if(e===e)return e;if(el.hasAttribute('data-jry-cd-end'))return NaN;var d=parseInt(el.getAttribute('data-jry-cd-for'),10);return d>0?seen(el.getAttribute('data-jry-countdown')||'cd',now)+d*1000:NaN}function over(el){el.setAttribute('data-jry-cd-state','ended');var a=el.getAttribute('data-jry-cd-ended'),d=q(el,'[data-jry-cd-done]');show(q(el,'[data-jry-cd-live]'),false);if(a==='text'&&d){show(d,true);return}el.style.display='none';if(a!=='close')return;var b=window.joryioBridge,s=el.closest?el.closest('section'):null;if(b&&typeof b.closeMessage==='function'){try{b.closeMessage()}catch(x){}}else if(s)s.style.display='none'}function draw(el,now){if(el.__jryEnd===undefined)el.__jryEnd=endOf(el,now);var E=el.__jryEnd;if(E!==E)return false;var r=Math.floor((E-now)/1000);if(r<=0){over(el);return false}var u=el.querySelectorAll('[data-jry-cd-unit]'),has={},val={},S={d:86400,h:3600,m:60,s:1},o='dhms',i,k;for(i=0;i<u.length;i++)has[u[i].getAttribute('data-jry-cd-unit')]=1;for(i=0;i<4;i++){k=o.charAt(i);if(has[k]){val[k]=Math.floor(r/S[k]);r-=val[k]*S[k]}}for(i=0;i<u.length;i++){var v=q(u[i],'[data-jry-cd-v]'),t=v&&(q(v,'bdi')||v);if(t)t.textContent=p2(val[u[i].getAttribute('data-jry-cd-unit')]||0)}if(el.getAttribute('data-jry-cd-state')!=='live'){el.setAttribute('data-jry-cd-state','live');show(q(el,'[data-jry-cd-live]'),true)}return true}function tick(){var l=document.querySelectorAll('[data-jry-countdown]'),now=Date.now(),any=false;for(var i=0;i<l.length;i++){if(l[i].getAttribute('data-jry-cd-state')!=='ended'&&draw(l[i],now))any=true}if(!any&&T){clearInterval(T);T=null}return any}function go(){if(tick()&&!T)T=setInterval(tick,1000)}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',go);else go()})();/*/jry-countdown*/"""
+
+        /**
+         * The embed allow-list (owner decision 2026-12-04): YouTube, Vimeo,
+         * Wistia, Loom, Spotify, Google Maps. The same directive, byte for
+         * byte, on every SDK and in the backend (IN_APP_EMBED_FRAME_SRC; the
+         * backend parity suite checks).
+         */
+        const val EMBED_FRAME_SRC = "frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://fast.wistia.net https://fast.wistia.com https://www.loom.com https://open.spotify.com https://www.google.com/maps/ https://maps.google.com"
+
+        /** The origins (and one path prefix) of [EMBED_FRAME_SRC]. */
+        private val EMBED_SOURCES: List<String> = EMBED_FRAME_SRC.removePrefix("frame-src ").split(' ')
+
+        /** The strict policy: only the bootstrap (by nonce) runs; frames only from the allow-list; no network. */
+        fun strictCsp(nonce: String): String =
+            "default-src 'none'; script-src 'nonce-$nonce'; style-src 'unsafe-inline'; img-src https: data:; media-src https: data:; font-src https: data:; $EMBED_FRAME_SRC; connect-src 'none'; form-action 'none'; base-uri 'none'; upgrade-insecure-requests"
+
+        /**
+         * A custom-code message's policy (both switches on, and the server
+         * marked it): author scripts run, the network is reachable over
+         * https, any https frame may load. No nonce: a nonce makes the
+         * engine ignore 'unsafe-inline'.
+         */
+        const val CUSTOM_CSP = "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: data:; media-src https: data:; font-src https: data:; frame-src https:; connect-src https:; form-action 'none'; base-uri 'none'; upgrade-insecure-requests"
+
+        /**
+         * May a sub-frame (an iframe in the message) load [url]? Strict: an
+         * http(s) URL on the embed allow-list. Custom: any https URL. The CSP
+         * says the same; this is the WebView's own gate in front of it.
+         */
+        fun subFrameAllowed(url: String, custom: Boolean): Boolean {
+            val u = url.trim()
+            if (custom) return u.startsWith("https://", ignoreCase = true)
+            if (!u.startsWith("https://", ignoreCase = true)) return false
+            val lower = u.lowercase()
+            return EMBED_SOURCES.any { src ->
+                if (src.endsWith("/")) lower.startsWith(src)
+                else lower == src || lower.startsWith("$src/") || lower.startsWith("$src?") || lower.startsWith("$src#")
+            }
+        }
+
+        /**
+         * API 23's navigation callback (the String overload) does not say
+         * which frame navigates. An embed navigating inside its own frame
+         * (a player moving between its pages) loads a URL from the allow-list
+         * (custom code: any https) WITHOUT a tap on a link - that is let
+         * through. A tapped link still opens outside, and a main-frame load
+         * that slips through this way is stopped by onPageStarted (only the
+         * main frame reports it), so the message document stays the one
+         * document with the bridge.
+         */
+        fun legacyNavigationAllowed(url: String, tapped: Boolean, custom: Boolean): Boolean =
+            !tapped && subFrameAllowed(url, custom)
+
+        /** A fresh, unguessable key binding a document's bootstrap to its bridge. */
+        fun newBridgeKey(): String = java.math.BigInteger(128, java.security.SecureRandom()).toString(16)
 
         /** The document loadDataWithBaseURL(null, ...) itself. */
         fun isInitialDocument(url: String): Boolean =
@@ -143,6 +222,12 @@ internal class InAppMessageRenderer(
             return false
         }
 
+        // Custom code (scripts run) only with both switches on and the server's mark.
+        val custom = allowCustomScriptsInAppMessages && html.customCode
+        // The bridge object is visible to EVERY frame in the WebView, an
+        // embedded third-party iframe included. Only the document holding this
+        // key (our bootstrap) can make a call count.
+        val bridgeKey = newBridgeKey()
         val webView = WebView(activity).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -150,10 +235,28 @@ internal class InAppMessageRenderer(
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            // Video (D507): WebView plays a <video> inline by default. An
+            // embedded player's own full-screen button goes through the
+            // WebChromeClient below (FullScreenEmbed, D590). Sound only after a
+            // tap; a muted autoplay (the Video block's only autoplay) may start
+            // by itself - iOS's `.audio` rule. The default, set here so it is a
+            // decision, not an accident.
+            settings.mediaPlaybackRequiresUserGesture = true
             setBackgroundColor(Color.TRANSPARENT)
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
         }
+        if (custom) {
+            // Author code reaches the network: never with the app's cookies
+            // for other sites (the WebView default, stated as a decision).
+            try { android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false) } catch (_: Throwable) {}
+        }
+
+        // Full screen (D590): over the whole dialog window, which is the full
+        // screen (MATCH_PARENT) - the activity's own decor sits behind it.
+        var dialogRef: Dialog? = null
+        val fullScreen = FullScreenEmbed { dialogRef?.window?.decorView as? ViewGroup }
+        webView.webChromeClient = fullScreen.chromeClient()
 
         val dialog = Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -166,7 +269,20 @@ internal class InAppMessageRenderer(
             // Any way the dialog goes (replaced by the next message included).
             // Delivered after a user's "dismissed", so the SDK reads it as
             // "removed unseen" only when nobody acted on the message.
-            setOnDismissListener { onEvent(InAppMessagePresenter.EVENT_HIDDEN, emptyMap()) }
+            setOnDismissListener {
+                // Never keep the player (or the message) alive past the message.
+                fullScreen.exit()
+                onEvent(InAppMessagePresenter.EVENT_HIDDEN, emptyMap())
+            }
+            // Back while a player is full screen leaves full screen, not the message.
+            setOnKeyListener { _, keyCode, event ->
+                if (keyCode == android.view.KeyEvent.KEYCODE_BACK && fullScreen.isShowing) {
+                    if (event.action == android.view.KeyEvent.ACTION_UP) fullScreen.exit()
+                    true
+                } else {
+                    false
+                }
+            }
             window?.apply {
                 setBackgroundDrawable(ColorDrawable(backdropColor(campaign.type)))
                 setLayout(
@@ -176,12 +292,13 @@ internal class InAppMessageRenderer(
                 setGravity(gravityFor(campaign.type))
             }
         }
+        dialogRef = dialog
 
         webView.addJavascriptInterface(
             Bridge(
-                campaignId = campaign.id,
+                key = bridgeKey,
                 type = campaign.type,
-                webView = webView,
+                webViewProvider = { webView },
                 dismiss = { reason ->
                     activity.runOnUiThread {
                         dialog.dismiss()
@@ -192,6 +309,7 @@ internal class InAppMessageRenderer(
                 onEvent = { action, meta -> activity.runOnUiThread { onEvent(action, meta) } },
                 openUrl = { url -> activity.runOnUiThread { openExternally(activity, url, campaign.id) } },
                 requestPush = { activity.runOnUiThread { requestPushPermission(activity) } },
+                seen = { key, now -> CountdownSeenStore.get(activity).firstSeen(key, now) },
             ),
             BRIDGE,
         )
@@ -218,6 +336,9 @@ internal class InAppMessageRenderer(
             ): Boolean {
                 val req = request ?: return true
                 val url = req.url?.toString() ?: return true
+                // An iframe in the message (an embed): its own navigation, inside
+                // its frame. Allowed from the allow-list (custom: any https).
+                if (!req.isForMainFrame) return !subFrameAllowed(url, custom)
                 val tapped = req.hasGesture() && req.isForMainFrame
                 if (navigationOpensExternally(url, tapped)) {
                     openExternally(activity, url, campaign.id)
@@ -227,11 +348,13 @@ internal class InAppMessageRenderer(
             }
 
             // API 23: the request form above is not called there, and this
-            // one returned false - ALLOWING the navigation.
+            // one returned false - ALLOWING the navigation. It cannot tell an
+            // embed's frame from the message: see legacyNavigationAllowed.
             @Deprecated("Deprecated in Java")
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                 val target = url ?: return true
                 val tapped = android.os.SystemClock.uptimeMillis() - lastTouchAt < TAP_WINDOW_MS
+                if (legacyNavigationAllowed(target, tapped, custom)) return false
                 if (navigationOpensExternally(target, tapped)) {
                     openExternally(activity, target, campaign.id)
                     onEvent("clicked", mapOf("action" to "link", "url" to target))
@@ -257,7 +380,7 @@ internal class InAppMessageRenderer(
 
         webView.loadDataWithBaseURL(
             null,
-            buildDocument(campaign.id, html, campaign.type),
+            buildDocument(campaign.id, html, campaign.type, bridgeKey = bridgeKey, custom = custom),
             "text/html",
             "UTF-8",
             null,
@@ -438,8 +561,16 @@ internal class InAppMessageRenderer(
      * / "desktop only" rules resolve, and (b) reports content height back so a
      * non-fullscreen message is exactly as tall as its content.
      */
-    internal fun buildDocument(campaignId: String, content: InAppContent.Html, type: MessageType): String {
-        val cid = jsString(campaignId)
+    internal fun buildDocument(
+        campaignId: String,
+        content: InAppContent.Html,
+        type: MessageType,
+        bridgeKey: String = campaignId,
+        custom: Boolean = false,
+    ): String {
+        // CID is the bridge key (newBridgeKey), not the campaign id: a frame
+        // that does not hold it cannot call the bridge.
+        val cid = jsString(bridgeKey)
         /*
          * A fresh, unpredictable nonce per message.
          *
@@ -456,11 +587,14 @@ internal class InAppMessageRenderer(
         val nonce = java.math.BigInteger(128, java.security.SecureRandom()).toString(16)
         // Author CSS that cannot close its <style> element (contract item 57).
         val css = escapeCss(content.css)
+        val csp = if (custom) CUSTOM_CSP else strictCsp(nonce)
+        // Custom mode: no nonce on the bootstrap (the policy has none).
+        val scriptOpen = if (custom) "<script>" else "<script nonce=\"$nonce\">"
         return """
             <!DOCTYPE html>
             <html>
             <head>
-            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-$nonce'; style-src 'unsafe-inline'; img-src https: data:; media-src https: data:; font-src https: data:; connect-src 'none'; form-action 'none'; base-uri 'none'; upgrade-insecure-requests">
+            <meta http-equiv="Content-Security-Policy" content="$csp">
             <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
             <style>
               html,body{margin:0;padding:0;background:transparent;}
@@ -473,7 +607,7 @@ internal class InAppMessageRenderer(
             </head>
             <body>
             ${content.html}
-            <script nonce="$nonce">
+            $scriptOpen
             (function(){
               var CID = $cid;
               // The editor emits jr-vp-* classes for per-device visibility. On
@@ -517,6 +651,20 @@ internal class InAppMessageRenderer(
                     pending[id] = resolve;
                     try { native.submitForm(CID, id, JSON.stringify(values || {})); } catch (e) { delete pending[id]; resolve({ok: false}); }
                   });
+                },
+                // A game block (BACKLOG D586): the server's draw comes back
+                // through the same promise table as a form's answer.
+                playGame: function(gameId, playId){
+                  return new Promise(function(resolve){
+                    var id = 'g' + (++seq);
+                    pending[id] = resolve;
+                    try { native.playGame(CID, id, str(gameId), str(playId)); } catch (e) { delete pending[id]; resolve({ok: false, reason: 'unavailable'}); }
+                  });
+                },
+                // A countdown block (BACKLOG D613): when this device first saw
+                // it, kept by the app (CountdownSeenStore), answered at once.
+                countdownSeen: function(key, now){
+                  try { var v = Number(native.countdownSeen(CID, str(key), String(now))); return v > 0 ? v : now; } catch (e) { return now; }
                 }
               };
 
@@ -580,6 +728,14 @@ internal class InAppMessageRenderer(
                   }
                 });
               }, true);
+
+              // Game blocks (BACKLOG D586): the same script as the web SDK's
+              // inapp-game-script.ts, byte for byte (the backend parity suite checks).
+              $GAME_SCRIPT
+
+              // Countdown blocks (BACKLOG D613): the same script as the web SDK's
+              // inapp-countdown-script.ts, byte for byte (the backend parity suite checks).
+              $COUNTDOWN_SCRIPT
 
               // The BODY's height (flow-root, so child margins are inside it),
               // not the root's: the root's scrollHeight is never below the
@@ -670,46 +826,69 @@ internal class InAppMessageRenderer(
      * blocks author script - can reach. Method names match the web SDK's
      * `joryioBridge` so a template authored once works on both.
      */
-    private class Bridge(
-        private val campaignId: String,
+    internal class Bridge(
+        /** The per-document key the bootstrap passes first (newBridgeKey); never the campaign id. */
+        private val key: String,
         private val type: MessageType,
-        private val webView: WebView,
+        /** A provider, so a JVM unit test can build the bridge without a WebView (it is read only to answer or resize). */
+        private val webViewProvider: () -> WebView,
         private val dismiss: (String) -> Unit,
         private val onEvent: (String, Map<String, Any?>) -> Unit,
         private val openUrl: (String) -> Unit,
         private val requestPush: () -> Unit,
+        /** A countdown block's first-seen time (BACKLOG D613): key, now -> the stored time, or now stored. */
+        private val seen: (String, Long) -> Long = { _, now -> now },
     ) {
+        private val webView: WebView get() = webViewProvider()
+
+        /**
+         * When this device first saw countdown block [blockKey] (BACKLOG D613,
+         * evergreen "N minutes after first seen"): the stored time, else
+         * [now] stored and returned. Synchronous, so the block starts at
+         * once. Epoch milliseconds as a string, as the bootstrap passes them.
+         */
+        @JavascriptInterface
+        fun countdownSeen(cid: String, blockKey: String?, now: String?): String {
+            val at = now?.toLongOrNull() ?: System.currentTimeMillis()
+            if (cid != key || blockKey.isNullOrBlank()) return at.toString()
+            return seen(blockKey, at).toString()
+        }
+
         // The rest of the web bridge (BACKLOG C23, 2026-09-26). Arguments
         // arrive as JSON strings from the bootstrap; the base SDK does the work
         // through onEvent, so this artifact stays free of a dependency on it.
         @JavascriptInterface
         fun logCustomEvent(cid: String, name: String?, propertiesJson: String?) {
-            if (cid != campaignId || name.isNullOrBlank()) return
+            if (cid != key || name.isNullOrBlank()) return
             onEvent("custom_event", mapOf("name" to name, "properties" to parseJsonObject(propertiesJson)))
         }
 
         @JavascriptInterface
-        fun setCustomUserAttribute(cid: String, key: String?, valueJson: String?) {
-            if (cid != campaignId || key.isNullOrBlank()) return
+        fun setCustomUserAttribute(cid: String, attribute: String?, valueJson: String?) {
+            // `attribute`, never `key`: a parameter named `key` shadowed the
+            // bridge key property, so the check compared the frame's cid with
+            // the attribute name - real calls were dropped and any frame that
+            // passed cid == name could set attributes (Scan 8, #1182).
+            if (cid != this.key || attribute.isNullOrBlank()) return
             val value = parseJsonObject(valueJson)["value"] ?: return
-            onEvent("set_attribute", mapOf("key" to key, "value" to value))
+            onEvent("set_attribute", mapOf("key" to attribute, "value" to value))
         }
 
         @JavascriptInterface
         fun changeUser(cid: String, userId: String?) {
-            if (cid != campaignId || userId.isNullOrBlank()) return
+            if (cid != key || userId.isNullOrBlank()) return
             onEvent("change_user", mapOf("userId" to userId))
         }
 
         @JavascriptInterface
         fun requestPushPermission(cid: String) {
-            if (cid != campaignId) return
+            if (cid != key) return
             requestPush()
         }
 
         @JavascriptInterface
         fun logConversion(cid: String, event: String?) {
-            if (cid != campaignId) return
+            if (cid != key) return
             onEvent("converted", mapOf("event" to (event ?: "in_app_conversion")))
         }
 
@@ -720,7 +899,7 @@ internal class InAppMessageRenderer(
          */
         @JavascriptInterface
         fun submitForm(cid: String, requestId: String?, valuesJson: String?) {
-            if (cid != campaignId || requestId.isNullOrBlank()) return
+            if (cid != key || requestId.isNullOrBlank()) return
             val id = requestId.replace("\\", "\\\\").replace("'", "\\'")
             val respond: (String) -> Unit = { json ->
                 webView.post { webView.evaluateJavascript("window.__joryioFormResult('$id', $json);", null) }
@@ -728,21 +907,36 @@ internal class InAppMessageRenderer(
             onEvent("form_submit", mapOf("values" to parseJsonObject(valuesJson), "respond" to respond))
         }
 
+        /**
+         * A game block's play (BACKLOG D586). The base SDK posts it with the
+         * message's delivery token; the server's draw lands in the message's
+         * promise (window.__joryioFormResult, the shared answer table).
+         */
+        @JavascriptInterface
+        fun playGame(cid: String, requestId: String?, gameId: String?, playId: String?) {
+            if (cid != key || requestId.isNullOrBlank()) return
+            val id = requestId.replace("\\", "\\\\").replace("'", "\\'")
+            val respond: (String) -> Unit = { json ->
+                webView.post { webView.evaluateJavascript("window.__joryioFormResult('$id', $json);", null) }
+            }
+            onEvent("game_play", mapOf("gameId" to gameId, "playId" to playId, "respond" to respond))
+        }
+
         @JavascriptInterface
         fun trackClick(cid: String, action: String?) {
-            if (cid != campaignId) return
+            if (cid != key) return
             onEvent("clicked", mapOf("action" to (action ?: "click")))
         }
 
         @JavascriptInterface
         fun closeMessage(cid: String) {
-            if (cid != campaignId) return
+            if (cid != key) return
             dismiss("bridge_close")
         }
 
         @JavascriptInterface
         fun navigate(cid: String, url: String?, target: String?) {
-            if (cid != campaignId || url == null) return
+            if (cid != key || url == null) return
             openUrl(url)
         }
 
@@ -755,7 +949,7 @@ internal class InAppMessageRenderer(
          */
         @JavascriptInterface
         fun setSize(cid: String, height: Int) {
-            if (cid != campaignId || height <= 0 || type == MessageType.FULLSCREEN) return
+            if (cid != key || height <= 0 || type == MessageType.FULLSCREEN) return
             webView.post {
                 val metrics = webView.resources.displayMetrics
                 webView.layoutParams = webView.layoutParams?.apply {

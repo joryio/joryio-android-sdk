@@ -33,6 +33,8 @@ internal class InAppMessagingManager(
      * it: one source, no drift.
      */
     private val allowHtmlJsInAppMessages: Boolean = false,
+    /** Mirrors JoryioConfig.allowCustomScriptsInAppMessages (effective only with HTML on). */
+    private val allowCustomScriptsInAppMessages: Boolean = false,
 ) {
     /**
      * What the HOST can render, when the host renders instead of this SDK.
@@ -51,6 +53,18 @@ internal class InAppMessagingManager(
      * - which is exactly right while the SDK is the one drawing.
      */
     internal var hostCapabilities: List<String>? = null
+
+    internal companion object {
+        /**
+         * A host renderer's declared list as sent (Scan 8): `content.script`
+         * only with allowHtmlJsInAppMessages AND allowCustomScriptsInAppMessages
+         * on - the app's two switches. A declared list narrows what the SDK
+         * reports, never turns custom code on by itself. The same rule as
+         * `placements.script`, on every SDK.
+         */
+        fun narrowHostCapabilities(declared: List<String>, allowHtml: Boolean, allowCustomScripts: Boolean): List<String> =
+            if (allowHtml && allowCustomScripts) declared else declared.filter { it != "content.script" }
+    }
     // Volatile: written by the sync on the main thread, read by track() on
     // whatever thread the host tracks from.
     @Volatile
@@ -166,10 +180,18 @@ internal class InAppMessagingManager(
      */
     internal fun rememberFormToken(campaign: InAppCampaign) {
         campaign.formToken?.let { presentedFormTokens[campaign.id] = it }
+        campaign.deliveryToken?.let { presentedDeliveryTokens[campaign.id] = it }
     }
+
+    /** The delivery tokens of presented messages, for a game block's play (BACKLOG D586). */
+    private val presentedDeliveryTokens = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     fun formTokenFor(campaignId: String): String? =
         presentedFormTokens[campaignId] ?: campaigns.firstOrNull { it.id == campaignId }?.formToken
+
+    /** The delivery token the server served with this campaign, for a game block's play (BACKLOG D586). */
+    fun deliveryTokenFor(campaignId: String): String? =
+        presentedDeliveryTokens[campaignId] ?: campaigns.firstOrNull { it.id == campaignId }?.deliveryToken
 
     suspend fun sync() {
         if (!canSend()) {
@@ -213,9 +235,15 @@ internal class InAppMessagingManager(
                 // `screen_context`: this manager runs the screen clock for
                 // `time_on_screen` triggers - also when a host draws, because
                 // the triggers are still evaluated here.
+                // `content.game`: the built-in HTML renderer runs the game
+                // block runtime (BACKLOG D586); a host renderer does not.
                 capabilities = ScreenClock.withCapability(
-                    hostCapabilities ?: if (allowHtmlJsInAppMessages) {
-                        listOf("content.native", "placements", "content.data", "cards", "content.html")
+                    hostCapabilities?.let { narrowHostCapabilities(it, allowHtmlJsInAppMessages, allowCustomScriptsInAppMessages) } ?: if (allowHtmlJsInAppMessages) {
+                        // `content.embed`: the renderer lets the embed allow-list
+                        // play; `content.script`: it runs a custom-code message's
+                        // scripts (both switches on).
+                        listOf("content.native", "placements", "content.data", "cards", "content.html", "content.game", "content.embed") +
+                            (if (allowCustomScriptsInAppMessages) listOf("content.script") else emptyList())
                     } else {
                         listOf("content.native", "placements", "content.data", "cards")
                     },
@@ -827,6 +855,7 @@ internal class InAppMessagingManager(
         // that is going away. NOT on identify: the anonymousId stays, the
         // server accepts the token for it, and every SDK keeps it there.
         presentedFormTokens.clear()
+        presentedDeliveryTokens.clear()
         scope.coroutineContext.cancelChildren()
         synchronized(claims) { claims.clear() }
         campaigns = emptyList()
