@@ -9,6 +9,7 @@ import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -46,7 +47,9 @@ import io.joryio.sdk.placements.placementProductElementId
  *
  * or `PlacementView(context, "home_hero")`. The SDK fills it for the signed-in
  * person, draws native items as a card and HTML items (only delivered when
- * `allowHtmlJsInAppMessages` is on) in a WebView with no script, measures
+ * `allowHtmlJsInAppMessages` is on) in a WebView that runs only the SDK's
+ * own bootstrap - a game block plays there, nothing the author wrote runs
+ * (BACKLOG D586) - measures
  * viewability - at least [PLACEMENT_VIEWABLE_FRACTION] of an item on screen
  * for [IN_APP_DISPLAY_DWELL_MS] while the window has focus - and reports
  * impressions, clicks and dismissals. A held-out person sees nothing and the
@@ -106,6 +109,8 @@ class PlacementView @JvmOverloads constructor(
     var productCardWidth: Int = PLACEMENT_PRODUCT_CARD_WIDTH
 
     private var sdk: Joryio? = null
+    /** An embedded player in full screen (D590), over the activity's decor view. */
+    private val fullScreen = FullScreenEmbed { activityDecor() }
     private var current: Placement? = null
     private var pending: Placement? = null
     private var drawn: List<Pair<View, PlacementItem>> = emptyList()
@@ -154,7 +159,18 @@ class PlacementView @JvmOverloads constructor(
         viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
         sdk?.detachPlacementHost(this)
         cancelTrackers()
+        // A player in full screen goes with the view (rotation, navigation away).
+        fullScreen.exit()
         super.onDetachedFromWindow()
+    }
+
+    private fun activityDecor(): ViewGroup? {
+        var c: Context? = context
+        while (c is android.content.ContextWrapper) {
+            if (c is android.app.Activity) return c.window?.decorView as? ViewGroup
+            c = c.baseContext
+        }
+        return null
     }
 
     private fun attachToSdk() {
@@ -191,6 +207,7 @@ class PlacementView @JvmOverloads constructor(
     // ── drawing ─────────────────────────────────────────────────────────
 
     private fun clear() {
+        fullScreen.exit()
         cancelTrackers()
         removeAllViews()
         drawn = emptyList()
@@ -421,18 +438,38 @@ class PlacementView @JvmOverloads constructor(
     }
 
     /**
-     * HTML without script: the document draws, links open outside (and count
-     * as clicks), nothing in it runs. The overlay's WebView settings otherwise.
+     * An HTML item. Without [Joryio.placementViewsRunScript] (the app's
+     * `allowHtmlJsInAppMessages`): no script at all - the document draws,
+     * links open outside (and count as clicks), nothing in it runs. With it
+     * (BACKLOG D586): JavaScript is on for the SDK's bootstrap ONLY - a
+     * fresh nonce CSP blocks every script the author wrote, as in an in-app
+     * message - which carries the shared game runtime
+     * ([InAppMessageRenderer.GAME_SCRIPT]) and a `joryioBridge.playGame`
+     * that plays through [PlacementItem.playGame], the item's delivery
+     * token, as the web SDK's placement frame does. Either way: links count
+     * and open outside, no file or content access, mixed content never,
+     * media only after a tap.
      */
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
     private fun htmlView(item: PlacementItem, content: PlacementContent): View {
         val web = WebView(context)
-        web.settings.javaScriptEnabled = false
+        val runScript = sdk?.placementViewsRunScript == true
+        // Custom code (D590): the server's mark AND both of the app's switches.
+        val custom = runScript && content.customCode && sdk?.placementViewsRunCustomCode == true
+        web.settings.javaScriptEnabled = runScript
+        if (custom) {
+            // Author code reaches the network: never with the app's cookies for other sites.
+            try { android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, false) } catch (_: Throwable) {}
+        }
+        // An embedded player's full-screen button (D590).
+        web.webChromeClient = fullScreen.chromeClient()
         web.settings.allowFileAccess = false
         web.settings.allowContentAccess = false
         web.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        // Video inline, sound only after a tap (D507, as InAppMessageRenderer).
+        web.settings.mediaPlaybackRequiresUserGesture = true
         web.isVerticalScrollBarEnabled = false
-        val client = PlacementWebViewClient { url ->
+        val client = PlacementWebViewClient(custom = custom) { url ->
             item.markClicked("link_click")
             open(url, item)
         }
@@ -443,12 +480,53 @@ class PlacementView @JvmOverloads constructor(
             false
         }
         web.webViewClient = client
-        val css = (content.css ?: "").replace("</", "<\\/")
-        val doc = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src https: data:; font-src https: data:; media-src https: data:; form-action 'none'; base-uri 'none'\">" +
-            "<style>html,body{margin:0;padding:0}img,video{max-width:100%;height:auto}$css</style></head><body>${content.html ?: ""}</body></html>"
-        web.loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
+        // The bridge object is visible to every frame (an embed's too): only
+        // the document holding this key can call it.
+        val bridgeKey = InAppMessageRenderer.newBridgeKey()
+        if (runScript) {
+            val seenStore = CountdownSeenStore.get(context)
+            web.addJavascriptInterface(PlacementGameBridge(bridgeKey, web, seen = { key, now -> seenStore.firstSeen(key, now) }) { gameId, playId, respond ->
+                // A play is the person's tap on the item: a click, as the web frame reports it.
+                item.markClicked()
+                item.playGame(gameId, playId, respond)
+            }, InAppMessageRenderer.BRIDGE)
+        }
+        web.loadDataWithBaseURL(null, placementDocument(item.id, content, runScript, bridgeKey, custom), "text/html", "utf-8", null)
         return web
+    }
+
+    /**
+     * The bridge an HTML item's bootstrap reaches (BACKLOG D586): `playGame`
+     * only - the method name, arguments and answer of InAppMessageRenderer's
+     * bridge, so the shared game runtime plays the same way in both. The
+     * answer lands in the document's promise (window.__joryioFormResult).
+     */
+    internal class PlacementGameBridge(
+        /** The per-document key (InAppMessageRenderer.newBridgeKey), never the item id. */
+        private val key: String,
+        private val webView: WebView,
+        /** A countdown block's first-seen time (BACKLOG D613, CountdownSeenStore). */
+        private val seen: (String, Long) -> Long = { _, now -> now },
+        private val play: (gameId: String, playId: String, respond: (String) -> Unit) -> Unit,
+    ) {
+        /** As InAppMessageRenderer's bridge: when this device first saw countdown block [blockKey]. */
+        @JavascriptInterface
+        fun countdownSeen(cid: String, blockKey: String?, now: String?): String {
+            val at = now?.toLongOrNull() ?: System.currentTimeMillis()
+            if (cid != key || blockKey.isNullOrBlank()) return at.toString()
+            return seen(blockKey, at).toString()
+        }
+
+        @JavascriptInterface
+        fun playGame(cid: String, requestId: String?, gameId: String?, playId: String?) {
+            if (cid != key || requestId.isNullOrBlank()) return
+            val id = requestId.replace("\\", "\\\\").replace("'", "\\'")
+            webView.post {
+                play(gameId ?: "", playId ?: "") { json ->
+                    webView.post { webView.evaluateJavascript("window.__joryioFormResult('$id', $json);", null) }
+                }
+            }
+        }
     }
 
     // ── viewability ─────────────────────────────────────────────────────
@@ -476,6 +554,8 @@ class PlacementView @JvmOverloads constructor(
      */
     internal class PlacementWebViewClient(
         private val now: () -> Long = { android.os.SystemClock.uptimeMillis() },
+        /** A custom-code item (D590): any https sub-frame may load. */
+        private val custom: Boolean = false,
         private val onTappedLink: (String) -> Unit,
     ) : WebViewClient() {
         /** Uptime of the last touch-up on the WebView (the API 23 tap signal). */
@@ -484,6 +564,8 @@ class PlacementView @JvmOverloads constructor(
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             val req = request ?: return true
             val url = req.url?.toString() ?: return true
+            // An embed's own frame (the allow-list only): it navigates inside itself.
+            if (!req.isForMainFrame) return !InAppMessageRenderer.subFrameAllowed(url, custom)
             route(url, tapped = req.hasGesture() && !req.isRedirect)
             return true
         }
@@ -491,8 +573,26 @@ class PlacementView @JvmOverloads constructor(
         @Deprecated("Deprecated in Java")
         override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
             val target = url ?: return true
-            route(target, tapped = legacyTapped(now(), lastTouchAt))
+            val tapped = legacyTapped(now(), lastTouchAt)
+            // API 23 cannot tell an embed's frame from the item's: an untapped
+            // load from the allow-list is the embed's own (legacyNavigationAllowed);
+            // a main-frame one is stopped in onPageStarted.
+            if (InAppMessageRenderer.legacyNavigationAllowed(target, tapped, custom)) return false
+            route(target, tapped = tapped)
             return true
+        }
+
+        // The item's own document is the only main-frame document (onPageStarted reports the main frame only).
+        private var initialStarted = false
+
+        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+            val first = !initialStarted
+            initialStarted = true
+            if (!first && url != null && !InAppMessageRenderer.isInitialDocument(url)) {
+                view?.stopLoading()
+                return
+            }
+            super.onPageStarted(view, url, favicon)
         }
 
         internal fun route(url: String, tapped: Boolean) {
@@ -514,6 +614,67 @@ class PlacementView @JvmOverloads constructor(
     }
 
     internal companion object {
+        /**
+         * An HTML item's document. Without script: `script-src 'none'`. With
+         * it: only the bootstrap's nonce runs (fresh and unpredictable per
+         * item), carrying the bridge's `playGame` and the shared game runtime.
+         */
+        fun placementDocument(itemId: String, content: PlacementContent, runScript: Boolean, bridgeKey: String = itemId, custom: Boolean = false): String {
+            val css = InAppMessageRenderer.escapeCss(content.css)
+            // Custom code (D590): the in-app custom-code policy exactly, no nonce
+            // (a nonce makes the engine ignore 'unsafe-inline'); only with script on.
+            val customMode = custom && runScript
+            val nonce = if (runScript && !customMode) java.math.BigInteger(128, java.security.SecureRandom()).toString(16) else null
+            val scriptSrc = if (nonce != null) "'nonce-$nonce'" else "'none'"
+            val csp = if (customMode) InAppMessageRenderer.CUSTOM_CSP
+            else "default-src 'none'; script-src $scriptSrc; style-src 'unsafe-inline'; img-src https: data:; font-src https: data:; media-src https: data:; ${InAppMessageRenderer.EMBED_FRAME_SRC}; connect-src 'none'; form-action 'none'; base-uri 'none'"
+            val head = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"$csp\">" +
+                "<style>html,body{margin:0;padding:0}img,video{max-width:100%;height:auto}$css</style></head><body>${content.html ?: ""}"
+            val script = when {
+                customMode -> "<script>${placementBootstrap(bridgeKey)}</script>"
+                nonce == null -> ""
+                else -> "<script nonce=\"$nonce\">${placementBootstrap(bridgeKey)}</script>"
+            }
+            return "$head$script</body></html>"
+        }
+
+        /**
+         * The item's bootstrap (BACKLOG D586): `joryioBridge.playGame` over
+         * the Java interface, through the same promise table as an in-app
+         * message's, then the shared game runtime - and the shared countdown
+         * runtime with `countdownSeen` (BACKLOG D613).
+         */
+        fun placementBootstrap(bridgeKey: String): String {
+            val cid = "\"" + bridgeKey.replace("\\", "\\\\").replace("\"", "\\\"").replace("<", "\\u003c") + "\""
+            return """
+                (function(){
+                  var CID = $cid;
+                  var native = window.${InAppMessageRenderer.BRIDGE};
+                  var pending = {}, seq = 0;
+                  window.__joryioFormResult = function(id, result) {
+                    var p = pending[id]; delete pending[id];
+                    if (p) { p(result || {ok: false}); }
+                  };
+                  function str(v) { return v === undefined || v === null ? '' : String(v); }
+                  window.${InAppMessageRenderer.BRIDGE} = {
+                    playGame: function(gameId, playId){
+                      return new Promise(function(resolve){
+                        var id = 'g' + (++seq);
+                        pending[id] = resolve;
+                        try { native.playGame(CID, id, str(gameId), str(playId)); } catch (e) { delete pending[id]; resolve({ok: false, reason: 'unavailable'}); }
+                      });
+                    },
+                    countdownSeen: function(key, now){
+                      try { var v = Number(native.countdownSeen(CID, str(key), String(now))); return v > 0 ? v : now; } catch (e) { return now; }
+                    }
+                  };
+                  ${InAppMessageRenderer.GAME_SCRIPT}
+                  ${InAppMessageRenderer.COUNTDOWN_SCRIPT}
+                })();
+            """.trimIndent()
+        }
+
         /** The products the view draws for an item: none when [showProducts] is off. */
         fun productsToDraw(products: List<PlacementProduct>, showProducts: Boolean): List<PlacementProduct> =
             if (showProducts) products else emptyList()

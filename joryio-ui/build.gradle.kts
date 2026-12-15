@@ -107,6 +107,9 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
 
     testImplementation("junit:junit:4.13.2")
+    // The real org.json for JVM tests: android.jar's copy is a stub, and the
+    // bridge parses its JSON arguments with it (InAppBridgeKeyTest).
+    testImplementation("org.json:json:20180813")
     androidTestImplementation("androidx.test:runner:1.5.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
 }

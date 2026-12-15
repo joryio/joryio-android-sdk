@@ -6,9 +6,11 @@
 # reflective calls into the base SDK were unprotected.
 
 # The base SDK finds the presenter by NAME (Class.forName) and constructs it
-# with (allowHtmlJsInAppMessages, debugEnabled). Renamed or shrunk, the lookup
-# fails and in-app messages silently stop displaying.
+# with (allowHtmlJsInAppMessages, allowCustomScriptsInAppMessages, debugEnabled),
+# or (allowHtmlJsInAppMessages, debugEnabled) from an older base SDK. Renamed or
+# shrunk, the lookup fails and in-app messages silently stop displaying.
 -keep class io.joryio.sdk.ui.DefaultInAppMessagePresenter {
+    <init>(boolean, boolean, boolean);
     <init>(boolean, boolean);
     public *;
 }

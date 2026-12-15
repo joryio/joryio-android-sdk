@@ -18,8 +18,13 @@ import io.joryio.sdk.models.InAppCampaign
  */
 internal class DefaultInAppMessagePresenter(
     allowHtmlJsInAppMessages: Boolean,
+    allowCustomScriptsInAppMessages: Boolean,
     debugEnabled: Boolean,
 ) : InAppMessagePresenter {
+
+    /** The pre-custom-code signature, kept for a base SDK that still calls it. */
+    constructor(allowHtmlJsInAppMessages: Boolean, debugEnabled: Boolean) :
+        this(allowHtmlJsInAppMessages, false, debugEnabled)
 
     init {
         UiLog.debugEnabled = debugEnabled
@@ -27,6 +32,7 @@ internal class DefaultInAppMessagePresenter(
 
     private val renderer = InAppMessageRenderer(
         allowHtmlJsInAppMessages = allowHtmlJsInAppMessages,
+        allowCustomScriptsInAppMessages = allowCustomScriptsInAppMessages,
     )
 
     override fun present(

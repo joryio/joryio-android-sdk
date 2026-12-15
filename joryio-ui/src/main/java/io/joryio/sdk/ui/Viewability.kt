@@ -29,45 +29,59 @@ internal object Viewability {
 }
 
 /**
- * Dwell timers for the targets inside [host]: each target's callback runs once,
- * after it has been viewable ([Viewability.fraction] >= PLACEMENT_VIEWABLE_FRACTION,
- * window focused) for IN_APP_DISPLAY_DWELL_MS without a break. The host calls
- * [check] on scroll / layout / focus changes and [cancel] when it detaches.
+ * Dwell timers: each target's callback runs once, after it has been viewable
+ * (its fraction >= PLACEMENT_VIEWABLE_FRACTION, window focused) for
+ * IN_APP_DISPLAY_DWELL_MS without a break. The host calls [check] on scroll /
+ * layout / focus changes and [cancel] when it detaches. Timers run on [host]'s
+ * handler; the secondary constructor is the one the views use, the primary one
+ * lets a JVM test drive the clock.
  */
-internal class ViewabilityTracker(private val host: View) {
-    private class Tracker(val target: View, val onViewable: () -> Unit) {
+internal class ViewabilityTracker(
+    private val focused: () -> Boolean,
+    private val post: (Runnable, Long) -> Unit,
+    private val unpost: (Runnable) -> Unit,
+) {
+    constructor(host: View) : this({ host.hasWindowFocus() }, { r, d -> host.postDelayed(r, d) }, { r -> host.removeCallbacks(r) })
+
+    private class Tracker(val fraction: () -> Double, val onViewable: () -> Unit) {
         var timer: Runnable? = null
         var done = false
     }
 
     private val trackers = ArrayList<Tracker>()
 
-    fun add(target: View, onViewable: () -> Unit) {
-        trackers.add(Tracker(target, onViewable))
+    /** True once every target has reported (or none is left). */
+    val finished: Boolean get() = trackers.all { it.done }
+
+    fun add(target: View, onViewable: () -> Unit) = add({ Viewability.fraction(target) }, onViewable)
+
+    /** A target measured by its own [fraction] (a Compose node). */
+    fun add(fraction: () -> Double, onViewable: () -> Unit) {
+        trackers.add(Tracker(fraction, onViewable))
     }
 
     fun cancel() {
-        trackers.forEach { t -> t.timer?.let { host.removeCallbacks(it) } }
+        trackers.forEach { t -> t.timer?.let(unpost) }
         trackers.clear()
     }
 
     fun check() {
-        val focused = host.hasWindowFocus()
+        val isFocused = focused()
         for (t in trackers.toList()) {
             if (t.done) continue
-            val viewable = focused && Viewability.fraction(t.target) >= PLACEMENT_VIEWABLE_FRACTION
+            val viewable = isFocused && t.fraction() >= PLACEMENT_VIEWABLE_FRACTION
             if (viewable && t.timer == null) {
                 val r = Runnable {
                     t.timer = null
-                    if (!t.done && host.hasWindowFocus() && Viewability.fraction(t.target) >= PLACEMENT_VIEWABLE_FRACTION && t in trackers) {
+                    if (!t.done && focused() && t.fraction() >= PLACEMENT_VIEWABLE_FRACTION && t in trackers) {
                         t.done = true
                         t.onViewable()
                     }
                 }
                 t.timer = r
-                host.postDelayed(r, IN_APP_DISPLAY_DWELL_MS)
+                post(r, IN_APP_DISPLAY_DWELL_MS)
             } else if (!viewable) {
-                t.timer?.let { host.removeCallbacks(it) }
+                t.timer?.let(unpost)
                 t.timer = null
             }
         }

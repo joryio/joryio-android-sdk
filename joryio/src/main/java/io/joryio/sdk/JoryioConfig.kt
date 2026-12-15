@@ -66,6 +66,21 @@ data class JoryioConfig @JvmOverloads constructor(
      */
     val allowHtmlJsInAppMessages: Boolean = false,
 
+    /**
+     * Let author scripts in an HTML in-app message run (BACKLOG custom code).
+     * Off by default, and effective only together with
+     * [allowHtmlJsInAppMessages]. When on, this SDK reports `content.script`,
+     * and a message the server marked as containing custom code (the
+     * workspace's "Allow custom code in in-app messages" switch is on, and an
+     * admin with the custom code permission saved it) renders with a CSP that
+     * lets its scripts run, reach the network over https and embed https
+     * frames. The bridge stays the only way into the SDK. Messages without
+     * custom code are unaffected. Also required when your own renderer draws
+     * messages (setInAppMessageCallback): a declared `content.script` is sent
+     * only with this and [allowHtmlJsInAppMessages] on.
+     */
+    val allowCustomScriptsInAppMessages: Boolean = false,
+
     // Privacy & GDPR
     //
     // `respectDoNotTrack` is GONE. It was accepted, stored and never read

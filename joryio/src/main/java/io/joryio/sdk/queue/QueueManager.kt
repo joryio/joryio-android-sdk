@@ -96,8 +96,10 @@ internal class QueueManager(
         batchSize: Int = 50,
         flushInterval: Long = 5000,
         maxQueueSize: Int = 1000,
+        /** A queue in memory, no database file: the queue of a refused initialize() (BACKLOG D619). */
+        ephemeral: Boolean = false,
     ) : this(
-        eventDao = JoryioDatabase.getInstance(context, sdkKey).eventDao(),
+        eventDao = (if (ephemeral) JoryioDatabase.inMemory(context) else JoryioDatabase.getInstance(context, sdkKey)).eventDao(),
         logger = logger,
         batchSize = batchSize,
         flushInterval = flushInterval,

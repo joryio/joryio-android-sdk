@@ -28,6 +28,7 @@ import io.joryio.sdk.ecommerce.EcommerceTracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import java.util.Date
@@ -63,6 +64,19 @@ class Joryio private constructor(
     private val appContext: Context = context.applicationContext
 
     /**
+     * initialize() refused this SDK: a key that is not an Android SDK key, or
+     * no key or no API host (BACKLOG D619). Such an instance is INERT, like
+     * iOS's unstarted SDK after a refused initialize(): it sends nothing,
+     * collects nothing, generates and persists nothing (memory-only storage
+     * and queue), and its id getters answer the empty values iOS answers -
+     * `getAnonymousId()` "", `getUserId()` null, `getSessionId()` "". It does
+     * not take the consent decided before initialize() nor the calls
+     * buffered before it: both wait for a later initialize() with a valid
+     * key, which replaces this instance and starts exactly like a first one.
+     */
+    internal val keyRefused: Boolean = !sdkKey.startsWith(SDK_KEY_PREFIX)
+
+    /**
      * The Activity currently in the foreground, or null.
      *
      * The SDK cannot display an in-app message without one - a Dialog needs an
@@ -92,6 +106,7 @@ class Joryio private constructor(
      * in constructor scope.
      */
     private val allowHtmlJsInAppMessages: Boolean = config.allowHtmlJsInAppMessages
+    private val allowCustomScriptsInAppMessages: Boolean = config.allowCustomScriptsInAppMessages
     private val debugEnabled: Boolean = config.enableDebug
     /** Captured at init like [debugEnabled]: `config` is a constructor parameter, not a property. */
     private val sendImmediately: Boolean = config.sendImmediately
@@ -160,8 +175,16 @@ class Joryio private constructor(
      */
     private fun discoverInAppPresenter(): InAppMessagePresenter? = try {
         val cls = Class.forName("io.joryio.sdk.ui.DefaultInAppMessagePresenter")
-        cls.getDeclaredConstructor(Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
-            .newInstance(allowHtmlJsInAppMessages, debugEnabled) as InAppMessagePresenter
+        val bool = Boolean::class.javaPrimitiveType
+        // (html, customScripts, debug) since custom code; an older UI artifact
+        // has only (html, debug) - then custom-code messages render strict.
+        try {
+            cls.getDeclaredConstructor(bool, bool, bool)
+                .newInstance(allowHtmlJsInAppMessages, allowCustomScriptsInAppMessages, debugEnabled) as InAppMessagePresenter
+        } catch (e: NoSuchMethodException) {
+            cls.getDeclaredConstructor(bool, bool)
+                .newInstance(allowHtmlJsInAppMessages, debugEnabled) as InAppMessagePresenter
+        }
     } catch (e: ClassNotFoundException) {
         logger.debug("joryio-android-ui not on the classpath; in-app messages will not be displayed by the SDK")
         null
@@ -818,13 +841,14 @@ class Joryio private constructor(
         // by far the most expensive thing in init (~163ms measured for the first
         // store), and bootstrapToken() reads this second file on the caller's
         // thread later in this same constructor.
-        PendingTokenStore.prewarm(appContext)
+        if (!keyRefused) PendingTokenStore.prewarm(appContext)
 
-        // Initialize storage
+        // Initialize storage - in memory only when the key is refused (D619).
         storage = StorageManager(
             context = context,
             sdkKey = sdkKey,
-            logger = logger
+            logger = logger,
+            ephemeral = keyRefused,
         )
 
         // Consent, as early as storage allows - before any collection path can
@@ -836,7 +860,11 @@ class Joryio private constructor(
         // (through the static methods) is applied HERE, not replayed after
         // init: replayed, it arrived after init had already started an in-app
         // sync and a push registration for a user who had said no.
-        val preInit = takePreInitConsent(appContext)
+        // A refused instance leaves them for the initialize() that succeeds (D619).
+        val preInit = if (keyRefused) PreInitConsent(optOut = null, consent = null, wipe = false) else takePreInitConsent(appContext)
+        // A refused instance records the privacy calls made on it as pre-init
+        // decisions: give the recorder its Context, so they reach the disk too.
+        if (keyRefused && PreInitStore.appContext == null) PreInitStore.appContext = appContext
 
         // The OPT-OUT switch (the person's own). `optOut = true` is PERSISTED
         // like an optOut() call; an optIn() / optOut() made before init wins
@@ -863,7 +891,7 @@ class Joryio private constructor(
 
         // The channel name the messaging service shows; persisted because the
         // service can run before initialize() in a cold process.
-        io.joryio.sdk.push.PushSettings.saveChannelName(
+        if (!keyRefused) io.joryio.sdk.push.PushSettings.saveChannelName(
             appContext,
             config.notificationChannelName?.takeIf { it.isNotBlank() } ?: io.joryio.sdk.push.PushSettings.DEFAULT_CHANNEL_NAME,
         )
@@ -919,7 +947,10 @@ class Joryio private constructor(
             flushInterval = config.flushInterval,
             // Was never passed, so QueueManager's own 10,000 applied against a documented 1,000.
             maxQueueSize = config.maxQueueSize,
+            ephemeral = keyRefused,
         )
+        // Nothing is ever queued by a refused instance: no flush loop either.
+        if (keyRefused) queueManager.stopAutoFlush()
 
         outbox = WriteOutbox(storage = storage, logger = logger, isWithdrawal = { isWithdrawal(it) })
 
@@ -937,7 +968,8 @@ class Joryio private constructor(
             sessionManager = sessionManager,
             storage = storage,
             logger = logger,
-            allowHtmlJsInAppMessages = allowHtmlJsInAppMessages
+            allowHtmlJsInAppMessages = allowHtmlJsInAppMessages,
+            allowCustomScriptsInAppMessages = allowCustomScriptsInAppMessages,
         )
         inAppMessagingManager.canSend = { canSend() }
 
@@ -956,10 +988,7 @@ class Joryio private constructor(
             userId = { identityManager.getUserId() },
             anonymousId = { identityManager.getAnonymousId() },
             sessionId = { sessionManager.getSessionId() },
-            capabilities = {
-                if (allowHtmlJsInAppMessages) listOf("placements", "content.native", "content.data", "content.html")
-                else listOf("placements", "content.native", "content.data")
-            },
+            capabilities = { placementCapabilities() },
             postMain = { r -> Handler(Looper.getMainLooper()).post(r) },
             log = { logger.debug(it) },
             // "Show when" (D465): `seconds` counts on the time_on_screen clock;
@@ -967,6 +996,8 @@ class Joryio private constructor(
             screenClock = inAppMessagingManager.screenClock,
             deliverEvent = { queueManager.deliver(it) },
             isEventQueued = { queueManager.isQueued(it) },
+            // A placement item's game block (BACKLOG D586): the web SDK's body - no campaignId.
+            postGamePlay = { token, gameId, playId, onResult -> postGamePlay(token, gameId, playId, null, onResult) },
         )
         queueManager.afterFlush = { placementManager.onEventsFlushed() }
 
@@ -1023,19 +1054,22 @@ class Joryio private constructor(
         // manager existed, so initialize() died with a NullPointerException on
         // EVERY launch - which the RN bridge turned into a rejected promise and
         // in-app messaging never worked on Android at all.
+        //
+        // A refused instance (D619) skips it inside: it displays nothing, and a
+        // later valid initialize() registers its own callbacks.
         setupDefaultInAppDisplay(context)
 
         // Clicks on notifications the SYSTEM drew (app in the background):
         // they open the launcher directly, never the trampoline. See
         // PushOpenTracker.
-        (context.applicationContext as? Application)?.registerActivityLifecycleCallbacks(pushOpenTracker)
+        if (!keyRefused) (context.applicationContext as? Application)?.registerActivityLifecycleCallbacks(pushOpenTracker)
 
         // Initialize push notifications (if FCM is available).
         //
         // Throwable, not Exception: firebase-messaging is compileOnly, so "not
         // available" arrives as NoClassDefFoundError — an Error. See
         // PushNotificationManager.bootstrapToken for the full note.
-        pushManager = try {
+        pushManager = if (keyRefused) null else try {
             PushNotificationManager(
                 context = appContext,
                 networkClient = networkClient,
@@ -1093,16 +1127,16 @@ class Joryio private constructor(
         // Blocked at launch (opted out, or consent denied): nothing collected
         // before is kept either - the queue, the attribute writes and the
         // outbox a previous launch left behind.
-        if (blocked()) discardCollectedData()
+        if (!keyRefused && blocked()) discardCollectedData()
 
         // The opt-out marker follows the switch, init-time decisions included.
-        syncOptOutMarker()
+        if (!keyRefused) syncOptOutMarker()
 
         // Validate the SDK-key format. A wrong/legacy key silently 401s every
         // request, so match the severity of the web SDK (which throws) WITHOUT
         // crashing the host app: log a prominent error and stay in a no-send state
         // (isInitialized stays false → every tracking call warn-drops).
-        if (!sdkKey.startsWith(SDK_KEY_PREFIX)) {
+        if (keyRefused) {
             android.util.Log.e(
                 "Joryio",
                 "Invalid SDK key: an Android SDK key starts with '$SDK_KEY_PREFIX'" +
@@ -1543,6 +1577,12 @@ class Joryio private constructor(
             cardManager.invalidate(clearDeviceState = true)
             // Nor the flags; their unsent exposures go as them.
             flagsManager.onIdentityChanged()
+            // The stored push token is re-bound to the new person, as iOS does
+            // and reset() already did here (Scan 9, finding 3). Without it a
+            // switch A -> B without reset() left A's pushes landing on the
+            // device B signed in on until the next unrelated re-registration.
+            // Only on a change: the same user identified again sends nothing.
+            pushManager?.reregisterToken()
         }
     }
 
@@ -1959,6 +1999,13 @@ class Joryio private constructor(
      *   is DENIED.
      */
     fun updateConsent(consent: TrackingConsent?) {
+        // A privacy decision is never lost (D619): on a refused instance it is
+        // recorded as one made before initialize() - in memory and on disk
+        // (PreInitStore) - and the valid initialize() applies it.
+        if (keyRefused) {
+            Companion.updateConsent(consent)
+            return
+        }
         when (consent) {
             TrackingConsent.GRANTED -> {
                 val was = this.consent
@@ -2020,7 +2067,9 @@ class Joryio private constructor(
     }
 
     /** The current tracking consent (the banner switch); see [isUserOptedOut] for the opt-out. */
-    fun getTrackingConsent(): TrackingConsent = consent
+    fun getTrackingConsent(): TrackingConsent =
+        // A refused instance answers what is decided or stored (D619), as before initialize().
+        if (keyRefused) Companion.getTrackingConsent() ?: TrackingConsent.GRANTED else consent
 
     /**
      * The person's own opt-out. PERSISTED, so it survives a restart; only
@@ -2035,6 +2084,11 @@ class Joryio private constructor(
      * consent, and retried until the server has it (contract item 36).
      */
     fun optOut() {
+        // Recorded for the valid initialize() on a refused instance (D619).
+        if (keyRefused) {
+            Companion.optOut()
+            return
+        }
         isOptedOut = true
         storage.setOptedOut(true)
         applySendGate()
@@ -2079,6 +2133,11 @@ class Joryio private constructor(
      * still sends nothing). The profile marker is set back to false, once.
      */
     fun optIn() {
+        // Recorded for the valid initialize() on a refused instance (D619).
+        if (keyRefused) {
+            Companion.optIn()
+            return
+        }
         val wasOptedOut = isOptedOut
         isOptedOut = false
         storage.setOptedOut(false)
@@ -2142,7 +2201,8 @@ class Joryio private constructor(
     }
 
     /** The person's own opt-out switch only - consent is [getTrackingConsent]. */
-    fun isUserOptedOut(): Boolean = isOptedOut
+    fun isUserOptedOut(): Boolean =
+        if (keyRefused) Companion.isUserOptedOut() else isOptedOut
 
     /*
      * Mirrors the backend's SUBSCRIPTION_CHANNELS and the web SDK's list. Five,
@@ -2304,7 +2364,8 @@ class Joryio private constructor(
      * registerPushToken() or a permission grant. Withdrawals not yet
      * delivered (an unsubscribe, the opt-out marker) are kept and still sent.
      */
-    fun wipeData() = wipeData(keepingToken = null)
+    // Recorded for the valid initialize() on a refused instance (D619).
+    fun wipeData() = if (keyRefused) Companion.wipeData() else wipeData(keepingToken = null)
 
     /**
      * [keepingToken]: the pre-init wipe at init keeps the token supplied for
@@ -2711,6 +2772,7 @@ class Joryio private constructor(
      * nothing on the other.
      */
     private fun setupDefaultInAppDisplay(context: Context) {
+        if (keyRefused) return
         if (inAppPresenter == null) inAppPresenter = discoverInAppPresenter()
 
         (context.applicationContext as? Application)?.registerActivityLifecycleCallbacks(
@@ -2962,6 +3024,79 @@ class Joryio private constructor(
     fun getPlacements(placementKeys: List<String>, callback: (Map<String, io.joryio.sdk.placements.Placement>) -> Unit) =
         placementManager.getPlacements(placementKeys, callback)
 
+    /**
+     * What the placements request says this app can draw (BACKLOG D586):
+     * `placements`, `content.native`, `content.data`; `content.html` with
+     * [JoryioConfig.allowHtmlJsInAppMessages]; and with it `placements.game`
+     * when the renderer plays game blocks - PlacementView does (it runs the
+     * item's HTML with JavaScript and the shared game runtime), unless the
+     * app declared otherwise with [setPlacementCapabilities]; and with
+     * [JoryioConfig.allowCustomScriptsInAppMessages] too, `placements.script`
+     * (BACKLOG D590): PlacementView runs a custom-code item's own scripts,
+     * unless the app declared a renderer that does not.
+     */
+    internal fun placementCapabilities(): List<String> {
+        if (!allowHtmlJsInAppMessages) return listOf("placements", "content.native", "content.data")
+        val caps = mutableListOf("placements", "content.native", "content.data", "content.html")
+        if (placementsPlayGames()) caps += "placements.game"
+        if (allowCustomScriptsInAppMessages && placementsRunScripts()) caps += "placements.script"
+        return caps
+    }
+
+    /** Declared by the app (null = not declared: PlacementView's own answer). */
+    @Volatile
+    private var placementHostCapabilities: List<String>? = null
+
+    private fun placementsPlayGames(): Boolean =
+        placementHostCapabilities?.contains("placements.game") ?: true
+
+    private fun placementsRunScripts(): Boolean =
+        placementHostCapabilities?.contains("placements.script") ?: true
+
+    /**
+     * Whether Joryio's placement views run an HTML item's script - the game
+     * runtime and its bridge, never the author's script (the CSP allows only
+     * the SDK's bootstrap). On with [JoryioConfig.allowHtmlJsInAppMessages],
+     * the same switch as HTML in-app messages. For Joryio's own views.
+     */
+    val placementViewsRunScript: Boolean get() = allowHtmlJsInAppMessages
+
+    /**
+     * Whether Joryio's placement views run a custom-code item's OWN scripts
+     * (BACKLOG D590): an item the server marked `customCode`, with both
+     * [JoryioConfig.allowHtmlJsInAppMessages] and
+     * [JoryioConfig.allowCustomScriptsInAppMessages] on. Such an item renders
+     * under the custom-code policy (the same as an in-app message's), with
+     * third-party cookies off and the per-document bridge key. Anything else
+     * keeps the strict policy (embeds only).
+     */
+    val placementViewsRunCustomCode: Boolean get() = allowHtmlJsInAppMessages && allowCustomScriptsInAppMessages
+
+    /**
+     * Declare what YOUR placement renderer can draw, when you draw items
+     * from [getPlacements] yourself (BACKLOG D586): `listOf("content.native",
+     * "placements.game")` when it plays game blocks through
+     * [io.joryio.sdk.placements.PlacementItem.playGame], `listOf("content.native")`
+     * when it does not. The server serves an item with a game only to a
+     * request that says `placements.game`, so declare it only if you play.
+     * Add `placements.script` only if your renderer runs a custom-code item's
+     * own scripts (BACKLOG D590); it is sent only with both
+     * [JoryioConfig.allowHtmlJsInAppMessages] and
+     * [JoryioConfig.allowCustomScriptsInAppMessages] on.
+     * Null or empty = not declared: the SDK describes its own PlacementView,
+     * which plays games whenever [JoryioConfig.allowHtmlJsInAppMessages] is on.
+     * A game item is HTML, so `placements.game` is sent only with that switch
+     * on. One answer for the whole app (one placements request serves every
+     * spot), so a PlacementView on screen follows it too. A change asks again
+     * for the placements on screen.
+     */
+    fun setPlacementCapabilities(capabilities: List<String>?) {
+        val declared = capabilities?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
+        val before = placementCapabilities()
+        placementHostCapabilities = declared
+        if (placementCapabilities() != before) placementManager.invalidate()
+    }
+
     /** [getPlacements] for coroutines. */
     suspend fun getPlacements(placementKeys: List<String>): Map<String, io.joryio.sdk.placements.Placement> =
         placementManager.getPlacements(placementKeys)
@@ -3149,6 +3284,11 @@ class Joryio private constructor(
                 val respond = meta["respond"] as? (String) -> Unit
                 submitInAppFormWithToken(campaign.id, values, campaign.formToken) { json -> respond?.invoke(json) }
             }
+            "game_play" -> {
+                @Suppress("UNCHECKED_CAST")
+                val respond = meta["respond"] as? (String) -> Unit
+                playInAppGameWithToken(campaign.id, meta["gameId"] as? String, meta["playId"] as? String, campaign.deliveryToken) { json -> respond?.invoke(json) }
+            }
             // A click keeps the name the message gave it (data-action, logClick, a
             // native button id); it used to be dropped here with the whole meta map.
             "clicked" -> reportInAppImpression(campaign.id, action, meta["action"] as? String, displayedFirst)
@@ -3202,6 +3342,71 @@ class Joryio private constructor(
                 onResult?.invoke(json)
             } catch (t: Throwable) {
                 logger.error("Form result callback threw: ${t.message}", t)
+            }
+        }
+    }
+
+    /**
+     * Play a game block inside an in-app message (BACKLOG D586): the server
+     * draws the prize - the message never does - and [onResult] gets its
+     * answer as JSON (`{ ok, playId, prizeId, segment, win, code? }` or
+     * `{ ok: false, reason }`), the shape the message's runtime animates to.
+     * [playId] is the message's id for this play (8-64 of letters, digits,
+     * `-`, `_`): a retry with the same one answers the same prize. For a
+     * host-rendered message (React Native, Unity); the SDK's own renderer
+     * calls it for you. Never fails loudly: an error is an `ok: false` answer.
+     */
+    fun playInAppGame(campaignId: String?, gameId: String?, playId: String?, onResult: ((String) -> Unit)?) =
+        playInAppGameWithToken(campaignId, gameId, playId, null, onResult)
+
+    internal fun playInAppGameWithToken(campaignId: String?, gameId: String?, playId: String?, deliveryToken: String?, onResult: ((String) -> Unit)?) {
+        val gson = io.joryio.sdk.network.WireJson.gson
+        fun answer(json: String) {
+            try {
+                onResult?.invoke(json)
+            } catch (t: Throwable) {
+                logger.error("Game result callback threw: ${t.message}", t)
+            }
+        }
+        val token = if (campaignId.isNullOrBlank()) null else deliveryToken ?: inAppMessagingManager.deliveryTokenFor(campaignId)
+        if (campaignId.isNullOrBlank() || gameId.isNullOrBlank() || playId.isNullOrBlank() || token == null || !canSend()) {
+            answer(gson.toJson(io.joryio.sdk.models.InAppGamePlayResponse(ok = false, reason = "unavailable")))
+            return
+        }
+        postGamePlay(token, gameId, playId, campaignId) { json -> answer(json) }
+    }
+
+    /**
+     * POST /v1/in-app/game-play (BACKLOG D586), for an in-app message's game
+     * and a placement item's (which sends no [campaignId]). Answers the
+     * server's JSON, or `{ ok: false, reason: "network" }`.
+     */
+    private fun postGamePlay(deliveryToken: String, gameId: String, playId: String, campaignId: String?, onResult: (String) -> Unit) {
+        val gson = io.joryio.sdk.network.WireJson.gson
+        if (!canSend()) {
+            onResult(gson.toJson(io.joryio.sdk.models.InAppGamePlayResponse(ok = false, reason = "unavailable")))
+            return
+        }
+        val request = io.joryio.sdk.models.InAppGamePlayRequest(
+            deliveryToken = deliveryToken,
+            gameId = gameId,
+            playId = playId,
+            campaignId = campaignId,
+            userId = identityManager.getUserId(),
+            anonymousId = identityManager.getAnonymousId(),
+        )
+        scope.launch {
+            val json = when (val result = networkClient.playInAppGame(request)) {
+                is NetworkResult.Success -> gson.toJson(result.data)
+                is NetworkResult.Error -> {
+                    logger.warn("Game play failed: ${result.message}")
+                    gson.toJson(io.joryio.sdk.models.InAppGamePlayResponse(ok = false, reason = "network"))
+                }
+            }
+            try {
+                onResult(json)
+            } catch (t: Throwable) {
+                logger.error("Game result callback threw: ${t.message}", t)
             }
         }
     }
@@ -3341,11 +3546,14 @@ class Joryio private constructor(
     fun getDeviceToken(): String? = storage.getDeviceToken()
 
     /** Current session id, when it started, and how long it has been running. */
-    fun getSessionInfo(): SessionInfo = sessionManager.getSession()
+    fun getSessionInfo(): SessionInfo =
+        // No session after a refused initialize(): "" and now, as iOS answers (D619).
+        if (keyRefused) Date().let { now -> SessionInfo(sessionId = "", sessionStart = now, lastActivity = now) }
+        else sessionManager.getSession()
 
     /** The identifiers this device is currently reporting under. */
     fun getIdentity(): Pair<String?, String> =
-        identityManager.getUserId() to identityManager.getAnonymousId()
+        if (keyRefused) null to "" else identityManager.getUserId() to identityManager.getAnonymousId()
 
     /**
      * How many events are waiting to be sent.
@@ -3804,24 +4012,39 @@ class Joryio private constructor(
     }
 
     /**
-     * Get anonymous ID
+     * Get anonymous ID. "" after a refused initialize() (wrong key, no key or
+     * no host), as on iOS: nothing is generated or stored then (D619).
      */
     fun getAnonymousId(): String {
+        if (keyRefused) return ""
         return identityManager.getAnonymousId()
     }
 
     /**
-     * Get user ID
+     * Get user ID. null after a refused initialize(), as on iOS (D619).
      */
     fun getUserId(): String? {
+        if (keyRefused) return null
         return identityManager.getUserId()
     }
 
     /**
-     * Get session ID
+     * Get session ID. "" after a refused initialize(), as on iOS (D619).
      */
     fun getSessionId(): String {
+        if (keyRefused) return ""
         return sessionManager.getSessionId()
+    }
+
+    /**
+     * A refused instance replaced by a valid initialize() (D619): stop the
+     * little it runs. It registered no lifecycle observer or callbacks, has
+     * no push manager, and its storage and queue live in memory.
+     */
+    private fun retireRefused() {
+        if (!keyRefused) return
+        queueManager.stopAutoFlush()
+        scope.cancel()
     }
 
     /** The API base URL actually in use. Diagnostics only. */
@@ -3913,6 +4136,15 @@ class Joryio private constructor(
         private var instance: Joryio? = null
 
         /**
+         * The instance, unless initialize() refused it (D619). A refused
+         * instance is what getInstance() returns, so a host calling it never
+         * crashes, but for everything decided before initialize() - the
+         * buffer, the consent and auth token taken by the constructor, the
+         * pre-init getters - the SDK has not started yet, as on iOS.
+         */
+        private val liveInstance: Joryio? get() = instance?.takeUnless { it.keyRefused }
+
+        /**
          * Initialize the SDK.
          *
          * [context] may be an Activity - pass the current one when initializing
@@ -3949,7 +4181,12 @@ class Joryio private constructor(
             // a log line - so an app that changed its API host kept sending to
             // the previous one with no explanation anywhere. iOS had the same
             // bug and at least printed.
-            instance?.let { existing ->
+            val effectiveKey = if (host == NO_HOST) "" else key
+            val refused = !effectiveKey.startsWith(SDK_KEY_PREFIX)
+            // A refused instance (D619) gives way to a valid key: the SDK then
+            // starts exactly as a first initialize() would. iOS likewise
+            // stays unstarted after a refused key and accepts a later one.
+            instance?.takeUnless { it.keyRefused && !refused }?.let { existing ->
                 if (existing.apiHost != host || existing.sdkKey != key) {
                     android.util.Log.e(
                         "Joryio",
@@ -3962,13 +4199,23 @@ class Joryio private constructor(
             }
 
             val sdk = synchronized(this) {
-                instance ?: Joryio(
+                instance?.takeUnless { it.keyRefused && !refused } ?: Joryio(
                     context = context.applicationContext,
-                    sdkKey = if (host == NO_HOST) "" else key,
+                    sdkKey = effectiveKey,
                     apiHost = host,
                     config = config ?: JoryioConfig(),
                     seedActivity = context as? android.app.Activity,
-                ).also { instance = it }
+                ).also { created ->
+                    instance?.retireRefused()
+                    instance = created
+                }
+            }
+            if (sdk.keyRefused) {
+                // The buffered calls wait for a valid initialize(); only those
+                // whose caller awaits an answer are answered now, so no bridge
+                // promise hangs (as iOS settleBufferedCallsAfterFailedInit).
+                settleBufferedCallsAfterRefusedInit()
+                return sdk
             }
             // Calls buffered before readiness run NOW - with synchronous
             // initialize() too. They used to be replayed only by
@@ -4108,7 +4355,7 @@ class Joryio private constructor(
          * decision.
          */
         fun isUserOptedOut(): Boolean =
-            instance?.isUserOptedOut()
+            liveInstance?.isUserOptedOut()
                 ?: synchronized(preInitLock) { preInitOptOut }
                 ?: PreInitStore.load()?.optOut
                 ?: StoredDecisions.get(PreInitStore.appContext, StoredDecisions.OPTED_OUT)
@@ -4124,7 +4371,7 @@ class Joryio private constructor(
          * iOS. Never null; the nullable type is kept for existing callers.
          */
         fun getTrackingConsent(): TrackingConsent? {
-            instance?.let { return it.getTrackingConsent() }
+            liveInstance?.let { return it.getTrackingConsent() }
             val decided = synchronized(preInitLock) { preInitConsentValue } ?: PreInitStore.load()?.consent
             // PENDING never reopens a stored denial (contract items 24, 45).
             return when (decided) {
@@ -4267,7 +4514,9 @@ class Joryio private constructor(
                     }
                 }
             }
-            instance?.let { existing ->
+            // A refused instance (D619) does not answer for a new initialize():
+            // that call may carry the valid key, and initialize() decides.
+            liveInstance?.let { existing ->
                 ready?.let { cb -> mainHandler.post { cb(existing) } }
                 return
             }
@@ -4322,6 +4571,31 @@ class Joryio private constructor(
              */
             val onDropped: (() -> Unit)? = null,
         )
+
+        /**
+         * After a refused initialize() (D619): the buffered calls that answer
+         * a callback are answered now (their `onDropped`), the rest stay
+         * buffered for a valid initialize().
+         */
+        private fun settleBufferedCallsAfterRefusedInit() {
+            val settled = mutableListOf<PendingAction>()
+            synchronized(pendingActions) {
+                var index = 0
+                var removedBeforeWipe = 0
+                val iterator = pendingActions.iterator()
+                while (iterator.hasNext()) {
+                    val action = iterator.next()
+                    if (action.onDropped != null) {
+                        if (index < preWipeActionCount) removedBeforeWipe++
+                        iterator.remove()
+                        settled.add(action)
+                    }
+                    index++
+                }
+                preWipeActionCount -= removedBeforeWipe
+            }
+            settleDropped(settled)
+        }
 
         /** Tell each discarded call (outside any lock). */
         private fun settleDropped(dropped: List<PendingAction>) {
@@ -4448,7 +4722,7 @@ class Joryio private constructor(
 
         /** Record [apply] for the constructor; false when an SDK already exists. */
         private fun recordPreInit(apply: () -> Unit): Boolean = synchronized(preInitLock) {
-            if (preInitConsumed || instance != null) return false
+            if (preInitConsumed || liveInstance != null) return false
             // Merge with what an earlier process left on disk, so recording
             // one decision does not erase another.
             if (preInitOptOut == null && preInitConsentValue == null && !preInitWipe) {
@@ -4506,7 +4780,7 @@ class Joryio private constructor(
         ) {
             var evicted: PendingAction? = null
             val sdk = synchronized(pendingActions) {
-                val ready = instance
+                val ready = liveInstance
                 if (ready == null || !drained) {
                     if (pendingActions.size >= MAX_PENDING_ACTIONS) {
                         val victim = pendingActions.firstOrNull { !it.withdrawal } ?: pendingActions.first()
@@ -4624,7 +4898,7 @@ class Joryio private constructor(
          * control calls are not data calls and are never dropped here.
          */
         private fun refusedBeforeInit(): Boolean = synchronized(preInitLock) {
-            if (preInitConsumed || instance != null) return false
+            if (preInitConsumed || liveInstance != null) return false
             val refused = isUserOptedOut() || getTrackingConsent() == TrackingConsent.DENIED
             if (refused) android.util.Log.d("Joryio", "Opted out or consent denied: a call made before initialize() is dropped")
             refused
@@ -4639,7 +4913,7 @@ class Joryio private constructor(
         /** An identity call before initialize(): a later token is no longer taken early (see [preInitAuthToken]). */
         private fun notePreInitIdentityCall() {
             synchronized(preInitLock) {
-                if (!preInitConsumed && instance == null) preInitIdentityCalled = true
+                if (!preInitConsumed && liveInstance == null) preInitIdentityCalled = true
             }
         }
 
@@ -4740,7 +5014,7 @@ class Joryio private constructor(
             // Before initialize(), also taken by the constructor ahead of its
             // first requests (see [preInitAuthToken]).
             synchronized(preInitLock) {
-                if (!preInitConsumed && instance == null && !preInitIdentityCalled && !token.isNullOrBlank()) {
+                if (!preInitConsumed && liveInstance == null && !preInitIdentityCalled && !token.isNullOrBlank()) {
                     preInitAuthToken = token
                 }
             }
@@ -4749,7 +5023,7 @@ class Joryio private constructor(
 
         fun setSdkAuthenticationErrorHandler(handler: ((SdkAuthError) -> Unit)?) {
             synchronized(preInitLock) {
-                if (!preInitConsumed && instance == null) preInitAuthHandler = handler
+                if (!preInitConsumed && liveInstance == null) preInitAuthHandler = handler
             }
             withSdk(keepThroughWipe = true) { it.setSdkAuthenticationErrorHandler(handler) }
         }
@@ -4761,4 +5035,4 @@ class Joryio private constructor(
  * message (a form submitted, the push prompt asked for): before the display
  * dwell they report `displayed` first, like a click or a dismissal.
  */
-private val SEEN_BY_INTERACTION = setOf("form_submit", "push_permission")
+private val SEEN_BY_INTERACTION = setOf("form_submit", "game_play", "push_permission")

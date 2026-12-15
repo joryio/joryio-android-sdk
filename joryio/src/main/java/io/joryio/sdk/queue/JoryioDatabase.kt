@@ -106,6 +106,16 @@ internal abstract class JoryioDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * A database in memory, never written to disk and never the shared
+         * [INSTANCE]: the queue of an SDK whose initialize() was refused
+         * (BACKLOG D619). Opening the shared one there created the refused
+         * key's database file AND pinned [INSTANCE] to it, so a later valid
+         * initialize() in the same process queued into the wrong file.
+         */
+        fun inMemory(context: Context): JoryioDatabase =
+            Room.inMemoryDatabaseBuilder(context.applicationContext, JoryioDatabase::class.java).build()
+
         fun clearInstance() {
             INSTANCE = null
         }

@@ -318,13 +318,16 @@ class FixRound5Test {
         @Suppress("UNCHECKED_CAST")
         val order = io.joryio.sdk.ecommerce.EcommerceOrder(
             orderId = "o1", items = items as List<io.joryio.sdk.ecommerce.EcommerceCartItem>, value = 10.0,
+            coupon = " SUMMER10 ",
         )
         sdk.ecommerce().purchase(order)
         pumpFor(300)
         sdk.flush()
         assertTrue(pumpUntil(6_000) { bodiesOf("/v1/track/batch").any { it.contains("Order Completed") } })
         val body = bodiesOf("/v1/track/batch").first { it.contains("Order Completed") }
-        assertTrue(body, body.contains("\"item_count\":2") && body.contains("\"p1\""))
+        assertTrue(body, body.contains("\"itemCount\":2") && body.contains("\"product_ids\":[\"p1\"") && !body.contains("item_count"))
+        // The one coupon key, as the server's match key (no `coupon`).
+        assertTrue(body, body.contains("\"coupon_codes\":[\"summer10\"]") && body.contains("\"coupon_count\":1") && !body.contains("\"coupon\":"))
     }
 
     @Test

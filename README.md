@@ -38,10 +38,10 @@ Kotlin DSL (`build.gradle.kts`):
 ```kotlin
 dependencies {
     // Everything, including in-app message display. Start here.
-    implementation("io.joryio:joryio-android-ui:1.4.0")
+    implementation("io.joryio:joryio-android-ui:1.5.0")
 
     // Or tracking/identity/push only - no in-app rendering, no WebView:
-    // implementation("io.joryio:joryio-android:1.4.0")
+    // implementation("io.joryio:joryio-android:1.5.0")
 }
 ```
 
@@ -49,7 +49,7 @@ Groovy (`build.gradle`):
 
 ```groovy
 dependencies {
-    implementation 'io.joryio:joryio-android-ui:1.4.0'
+    implementation 'io.joryio:joryio-android-ui:1.5.0'
 }
 ```
 

@@ -13,12 +13,19 @@ import java.util.*
 internal class StorageManager(
     context: Context,
     private val sdkKey: String,
-    private val logger: Logger
+    private val logger: Logger,
+    /**
+     * Memory only, nothing written to disk: the store of an SDK whose
+     * initialize() was refused (BACKLOG D619). Its consent copies are not
+     * mirrored into the key-independent [StoredDecisions] either - an empty
+     * refused store used to overwrite a real stored opt-out there.
+     */
+    private val ephemeral: Boolean = false,
 ) {
     // Encrypted at rest via EncryptedSharedPreferences (see SecurePrefs); this file holds the
     // sensitive identity KV (anonymousId, userId, session) and the FCM device token. Falls back
     // to plaintext SharedPreferences only on API < 23 or a keystore failure — never crashes.
-    private val prefs: SharedPreferences = run {
+    private val prefs: SharedPreferences = if (ephemeral) InMemoryPreferences() else run {
         val file = "joryio_${sdkKey.hashCode()}"
         // A launch that ran on the plaintext fallback (Keystore unavailable)
         // queued writes there; they are merged into the encrypted store when
@@ -50,12 +57,16 @@ internal class StorageManager(
      * survives both, and [getOptedOut] honours either copy.
      */
     private val consentMirror: SharedPreferences =
-        context.applicationContext.getSharedPreferences("joryio_consent_${sdkKey.hashCode()}", Context.MODE_PRIVATE)
+        if (ephemeral) InMemoryPreferences() else context.applicationContext.getSharedPreferences("joryio_consent_${sdkKey.hashCode()}", Context.MODE_PRIVATE)
 
     /** For the key-independent copy read before initialize() ([StoredDecisions]). */
     private val appContext: Context = context.applicationContext
 
     init {
+        if (!ephemeral) mirrorStoredDecisions()
+    }
+
+    private fun mirrorStoredDecisions() {
         // An install upgraded from a build without the mirror: copy an
         // existing opt-out across now, while the encrypted store still opens.
         if (prefs.getBoolean(KEY_OPTED_OUT, false) && !consentMirror.contains(KEY_OPTED_OUT)) {
@@ -512,7 +523,7 @@ internal class StorageManager(
     fun setOptedOut(value: Boolean) {
         prefs.edit().putBoolean(KEY_OPTED_OUT, value).apply()
         consentMirror.edit().putBoolean(KEY_OPTED_OUT, value).apply()
-        StoredDecisions.set(appContext, StoredDecisions.OPTED_OUT, value)
+        if (!ephemeral) StoredDecisions.set(appContext, StoredDecisions.OPTED_OUT, value)
     }
 
     /**
@@ -529,7 +540,7 @@ internal class StorageManager(
     fun setConsentDenied(value: Boolean) {
         prefs.edit().putBoolean(KEY_CONSENT_DENIED, value).apply()
         consentMirror.edit().putBoolean(KEY_CONSENT_DENIED, value).apply()
-        StoredDecisions.set(appContext, StoredDecisions.CONSENT_DENIED, value)
+        if (!ephemeral) StoredDecisions.set(appContext, StoredDecisions.CONSENT_DENIED, value)
     }
 
     /**

@@ -916,6 +916,13 @@ internal class NetworkClient(
         }
     }
 
+    /** No retry: a play is answered once; the message's runtime retries with the same playId. */
+    suspend fun playInAppGame(request: io.joryio.sdk.models.InAppGamePlayRequest): NetworkResult<io.joryio.sdk.models.InAppGamePlayResponse> {
+        return executeWithRetry("playInAppGame") {
+            api.playInAppGame(request)
+        }
+    }
+
     // MARK: - Push Notifications
 
     suspend fun registerPushToken(request: PushTokenRequest): NetworkResult<PushTokenResponse> {

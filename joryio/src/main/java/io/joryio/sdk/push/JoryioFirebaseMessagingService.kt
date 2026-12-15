@@ -46,8 +46,11 @@ class JoryioFirebaseMessagingService : FirebaseMessagingService() {
         // getInstance(): getInstance() throws before init, and this service
         // can run in a process where init has not finished (initializeAsync).
         try {
-            if (Joryio.isInitialized()) {
-                Joryio.getInstance().pushManager?.registerToken(token)
+            // A refused initialize() (D619) has no push manager: the token
+            // waits for a valid one, as before initialize().
+            val pushManager = if (Joryio.isInitialized()) Joryio.getInstance().pushManager else null
+            if (pushManager != null) {
+                pushManager.registerToken(token)
             } else {
                 // Persist the token so initialize() can recover and register it
                 // (see PushNotificationManager.bootstrapToken).

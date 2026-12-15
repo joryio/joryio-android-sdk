@@ -121,6 +121,12 @@ internal interface JoryioApi {
         @Body request: io.joryio.sdk.models.InAppFormSubmitRequest
     ): Response<io.joryio.sdk.models.InAppFormSubmitResponse>
 
+    /** A game block inside an in-app message (BACKLOG D586); the same route the web SDK posts to. */
+    @POST("v1/in-app/game-play")
+    suspend fun playInAppGame(
+        @Body request: io.joryio.sdk.models.InAppGamePlayRequest
+    ): Response<io.joryio.sdk.models.InAppGamePlayResponse>
+
     /** Register push notification device token. */
     @POST("v1/push/register")
     suspend fun registerPushToken(

@@ -135,6 +135,13 @@ internal class PlacementManager(
     private val isEventQueued: suspend (String) -> Boolean = { false },
     /** Runs a block after a delay (ms); returns its cancel. A seam for tests. */
     private val schedule: ((Long, () -> Unit) -> (() -> Unit))? = null,
+    /**
+     * Posts a game block's play (BACKLOG D586) with the item's delivery
+     * token, game and play ids; answers the server's JSON. The SDK wires it to
+     * `POST /v1/in-app/game-play`.
+     */
+    private val postGamePlay: (deliveryToken: String, gameId: String, playId: String, onResult: (String) -> Unit) -> Unit =
+        { _, _, _, onResult -> onResult(PLACEMENT_GAME_UNAVAILABLE) },
 ) : PlacementReporter {
 
     private class Entry(val placement: PlacementWire, val fetchedAt: Long)
@@ -709,6 +716,21 @@ internal class PlacementManager(
         send(body)
     }
 
+    /**
+     * A game block's play (BACKLOG D586): only for the person it was served
+     * to, with consent, and with the item's delivery token - the token names
+     * the campaign (or journey step), variant and person the server plays.
+     * Refused on the device otherwise, with nothing sent.
+     */
+    override fun playGame(generation: Int, key: String, item: PlacementItemWire, gameId: String?, playId: String?, onResult: (String) -> Unit) {
+        val token = item.deliveryToken
+        if (generation != this.generation || consent() != "granted" || token.isNullOrEmpty() || gameId.isNullOrBlank() || playId.isNullOrBlank()) {
+            onResult(PLACEMENT_GAME_UNAVAILABLE)
+            return
+        }
+        postGamePlay(token, gameId, playId, onResult)
+    }
+
     override fun dismiss(generation: Int, key: String, item: PlacementItemWire) {
         if (generation != this.generation) return
         report(generation, key, item, "dismissed", null)
@@ -936,6 +958,7 @@ internal class PlacementManager(
                 closeButton = c.bool("closeButton") == true,
                 html = c.str("html"),
                 css = c.str("css"),
+                customCode = c.str("kind") == "html" && c.bool("customCode") == true,
             )
         }
         val triggers = (o.get("triggers")?.takeIf { it.isJsonArray }?.asJsonArray ?: JsonArray()).mapNotNull { t ->
