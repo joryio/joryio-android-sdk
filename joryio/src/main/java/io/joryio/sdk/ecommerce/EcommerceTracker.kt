@@ -93,8 +93,6 @@ data class EcommerceOrder(
     val discount: Double? = null,
     val coupon: String? = null
 ) {
-    // filterNotNull: a Java or bridge caller can put a null in the list.
-    val itemCount: Int get() = items.filterNotNull().sumOf { it.quantity }
 }
 
 /**
@@ -200,15 +198,50 @@ class EcommerceTracker @JvmOverloads constructor(
         }
     }
 
-    private fun itemsData(items: List<EcommerceCartItem>) = lines(items).map { item ->
-        buildMap<String, Any?> {
-            put("product_id", item.productId)
-            put("name", item.name)
-            put("price", item.price)
-            put("quantity", item.quantity)
-            item.variantId?.let { put("variant_id", it) }
-            item.sku?.let { put("sku", it) }
+    /**
+     * The lines of a cart or order event in the ONE ecommerce shape every
+     * Joryio sender writes (the server's common/events/order-completed-items.ts):
+     * `items` (product_id, name, price, quantity, category, brand, variant_id,
+     * sku - only keys with a value), `product_ids` (distinct), `itemCount`
+     * (every line's quantity), and `items_truncated: true` past [ITEMS_MAX]
+     * lines. Used by Cart Viewed, Cart Updated, Checkout Started and Order
+     * Completed alike.
+     */
+    // `as String?`: a Java or bridge caller can pass a null id despite the type.
+    @Suppress("USELESS_CAST")
+    private fun lineProperties(items: List<EcommerceCartItem>): Map<String, Any?> {
+        val all = lines(items)
+        val distinct = all.mapNotNull { (it.productId as String?)?.takeIf { id -> id.isNotEmpty() } }.distinct()
+        val kept = all.take(ITEMS_MAX).map { item ->
+            buildMap<String, Any?> {
+                put("product_id", item.productId)
+                put("name", item.name)
+                put("price", item.price)
+                put("quantity", item.quantity)
+                item.category?.let { put("category", it) }
+                item.brand?.let { put("brand", it) }
+                item.variantId?.let { put("variant_id", it) }
+                item.sku?.let { put("sku", it) }
+            }
         }
+        val out = mutableMapOf<String, Any?>(
+            "items" to kept,
+            "product_ids" to distinct.take(ITEMS_MAX),
+            "itemCount" to all.sumOf { it.quantity },
+        )
+        if (all.size > kept.size || distinct.size > ITEMS_MAX) out["items_truncated"] = true
+        return out
+    }
+
+    /**
+     * `coupon_codes` / `coupon_count`: the code as the server's match key
+     * (trimmed, lower-cased - order-coupons.ts couponKey), so "coupon_codes
+     * contains summer10" matches an SDK order and a store order alike.
+     */
+    private fun couponProperties(coupon: String?): Map<String, Any?> {
+        val key = coupon?.trim()?.take(255)?.lowercase().orEmpty()
+        return if (key.isEmpty()) mapOf("coupon_codes" to emptyList<String>(), "coupon_count" to 0)
+        else mapOf("coupon_codes" to listOf(key), "coupon_count" to 1)
     }
 
     // MARK: - Product Events
@@ -306,9 +339,7 @@ class EcommerceTracker @JvmOverloads constructor(
      */
     fun cartViewed(items: List<EcommerceCartItem>?, cartValue: Double) {
         if (!validItems("cartViewed", items) || !validAmount("cartViewed", "cartValue", cartValue)) return
-        send("Cart Viewed", mapOf(
-            "items" to itemsData(items!!),
-            "item_count" to lines(items).sumOf { it.quantity },
+        send("Cart Viewed", lineProperties(items!!) + mapOf(
             "cart_value" to cartValue,
             "currency" to config.currency
         ))
@@ -319,9 +350,7 @@ class EcommerceTracker @JvmOverloads constructor(
      */
     fun updateCart(items: List<EcommerceCartItem>?, cartValue: Double) {
         if (!validItems("updateCart", items) || !validAmount("updateCart", "cartValue", cartValue)) return
-        send("Cart Updated", mapOf(
-            "items" to itemsData(items!!),
-            "item_count" to lines(items).sumOf { it.quantity },
+        send("Cart Updated", lineProperties(items!!) + mapOf(
             "cart_value" to cartValue,
             "currency" to config.currency
         ))
@@ -339,12 +368,11 @@ class EcommerceTracker @JvmOverloads constructor(
         properties: Map<String, Any?>? = emptyMap()
     ) {
         if (!validItems("startCheckout", items) || !validAmount("startCheckout", "cartValue", cartValue)) return
-        val props = mutableMapOf<String, Any?>(
-            "items" to itemsData(items!!),
-            "item_count" to lines(items).sumOf { it.quantity },
+        val props = lineProperties(items!!).toMutableMap()
+        props.putAll(mapOf(
             "value" to cartValue,
             "currency" to config.currency
-        )
+        ))
         props.putAll(properties.orEmpty())
         send("Checkout Started", props)
     }
@@ -378,19 +406,6 @@ class EcommerceTracker @JvmOverloads constructor(
             !validOptionalAmount("purchase", "tax", order.tax) ||
             !validOptionalAmount("purchase", "discount", order.discount)
         ) return
-        val itemsData = lines(order.items).map { item ->
-            buildMap<String, Any?> {
-                put("product_id", item.productId)
-                put("name", item.name)
-                put("price", item.price)
-                put("quantity", item.quantity)
-                item.category?.let { put("category", it) }
-                item.brand?.let { put("brand", it) }
-                item.variantId?.let { put("variant_id", it) }
-                item.sku?.let { put("sku", it) }
-            }
-        }
-
         val props = mutableMapOf<String, Any?>(
             // `total` and `orderId`, NOT `value` and `order_id`.
             //
@@ -404,15 +419,16 @@ class EcommerceTracker @JvmOverloads constructor(
             // The demo app hit the same thing and its comment already warned
             // about it - the SDK it was warning about never got fixed.
             "orderId" to order.orderId,
-            "items" to itemsData,
-            "item_count" to order.itemCount,
             "total" to order.value,
             "currency" to (order.currency ?: config.currency)
         )
         order.shipping?.let { props["shipping"] = it }
         order.tax?.let { props["tax"] = it }
         order.discount?.let { props["discount"] = it }
-        order.coupon?.let { props["coupon"] = it }
+        // items / product_ids / itemCount (/ items_truncated) and
+        // coupon_codes / coupon_count: the one shape every sender uses.
+        props.putAll(lineProperties(order.items))
+        props.putAll(couponProperties(order.coupon))
 
         send("Order Completed", props)
     }
@@ -543,6 +559,9 @@ class EcommerceTracker @JvmOverloads constructor(
     }
 
     companion object {
+        /** At most this many `items` / `product_ids` on one event (the server caps at the same 50). */
+        const val ITEMS_MAX = 50
+
         /**
          * Create an e-commerce tracker. Safe before initialize(): its events
          * are buffered until the SDK is ready (it used to throw).

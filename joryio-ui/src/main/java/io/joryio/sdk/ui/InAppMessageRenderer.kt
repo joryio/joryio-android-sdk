@@ -69,6 +69,33 @@ internal class InAppMessageRenderer(
         const val TAP_WINDOW_MS = 1_000L
 
         /**
+         * The `reason` a backdrop tap dismisses with - the web SDK's
+         * `dismiss(id, 'backdrop')`. iOS reports no reason, only the
+         * `dismissed` action, and that action is the only part that reaches
+         * the server on every platform.
+         */
+        const val DISMISS_REASON_BACKDROP = "backdrop"
+
+        /**
+         * Whether a tap on the dimmed backdrop closes the message - the same
+         * rule on iOS (InAppWebMessageView / InAppNativeMessageView) and web:
+         * only modal and fullscreen have a backdrop at all (a banner or
+         * slide-up does not dim, so there is nothing to tap), and then the
+         * message's "Tapping outside closes it" setting decides -
+         * `backdropDismissible`, HTML and native alike, true when absent.
+         */
+        fun backdropDismisses(type: MessageType, backdropDismissible: Boolean): Boolean =
+            (type == MessageType.MODAL || type == MessageType.FULLSCREEN) && backdropDismissible
+
+        /**
+         * A point (in the parent's coordinates) outside the message's own
+         * bounds - on the backdrop, not on the card or the WebView. A tap on
+         * the card's empty space must never close it.
+         */
+        fun outsideBody(left: Int, top: Int, right: Int, bottom: Int, x: Float, y: Float): Boolean =
+            x < left || x >= right || y < top || y >= bottom
+
+        /**
          * Author CSS, made unable to end the `<style>` element it sits in
          * (contract item 57): `</` becomes `<\/` - the same characters to the
          * CSS parser (`\/` is an escaped `/`), not an end tag to the HTML
@@ -258,12 +285,13 @@ internal class InAppMessageRenderer(
         val fullScreen = FullScreenEmbed { dialogRef?.window?.decorView as? ViewGroup }
         webView.webChromeClient = fullScreen.chromeClient()
 
+        // HTML modal / slide-up: min(maxWidth, screen - margins) wide.
+        val root = wrap(activity, webView, campaign.type, campaign.maxWidth)
         val dialog = Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
-            // HTML modal / slide-up: min(maxWidth, screen - margins) wide.
-            setContentView(wrap(activity, webView, campaign.type, campaign.maxWidth))
-            // Back button dismisses, like tapping the backdrop. A message the
-            // user cannot escape is a trap, whatever the campaign says.
+            setContentView(root)
+            // Back button ALWAYS dismisses, whatever "Tapping outside closes
+            // it" says. A message the user cannot escape is a trap.
             setCancelable(true)
             setOnCancelListener { onEvent("dismissed", mapOf("reason" to "back")) }
             // Any way the dialog goes (replaced by the next message included).
@@ -293,6 +321,20 @@ internal class InAppMessageRenderer(
             }
         }
         dialogRef = dialog
+
+        // A tap on the dimmed backdrop closes a modal / fullscreen message when
+        // its "Tapping outside closes it" is on, as on iOS and web. The dialog
+        // window fills the screen, so this has to be our own listener: only
+        // back used to close it.
+        if (backdropDismisses(campaign.type, html.backdropDismissible)) {
+            onBackdropTap(root, webView) {
+                if (dialog.isShowing && !fullScreen.isShowing) {
+                    dialog.dismiss()
+                    current = null
+                    onEvent("dismissed", mapOf("reason" to DISMISS_REASON_BACKDROP))
+                }
+            }
+        }
 
         webView.addJavascriptInterface(
             Bridge(
@@ -447,13 +489,15 @@ internal class InAppMessageRenderer(
 
         val body = InAppNativeView.build(activity, content, campaign.type, host)
 
+        val root = wrap(activity, body, campaign.type)
         val d = Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
-            setContentView(wrap(activity, body, campaign.type))
-            // Honour the author's choice, but the back button ALWAYS works:
-            // backdropDismissible=false must not become "cannot be closed".
+            setContentView(root)
+            // Honour the author's choice (the backdrop tap below), but the
+            // back button ALWAYS works: backdropDismissible=false must not
+            // become "cannot be closed". No setCanceledOnTouchOutside: the
+            // window fills the screen, so there is no "outside" for it to see.
             setCancelable(true)
-            setCanceledOnTouchOutside(content.backdropDismissible)
             setOnCancelListener { onEvent("dismissed", mapOf("reason" to "back")) }
             // Any way the dialog goes (replaced by the next message included).
             // Delivered after a user's "dismissed", so the SDK reads it as
@@ -470,6 +514,16 @@ internal class InAppMessageRenderer(
         }
         dialog = d
 
+        if (backdropDismisses(campaign.type, content.backdropDismissible)) {
+            onBackdropTap(root, body) {
+                if (d.isShowing) {
+                    d.dismiss()
+                    current = null
+                    onEvent("dismissed", mapOf("reason" to DISMISS_REASON_BACKDROP))
+                }
+            }
+        }
+
         current?.dismiss()
         current = d
         d.show()
@@ -480,6 +534,41 @@ internal class InAppMessageRenderer(
     }
 
     // ── Presentation ────────────────────────────────────────────────────────
+
+    /**
+     * Calls [onTap] for a tap that starts AND ends on [root] outside [body]
+     * (its direct child) - the backdrop. A touch the body takes (the WebView,
+     * a button) never reaches [root]'s listener; a touch on the body's own
+     * empty space does, and is let through untouched by the bounds check.
+     * A drag that starts on the card and ends on the backdrop is not a tap.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun onBackdropTap(root: View, body: View, onTap: () -> Unit) {
+        var downOutside = false
+        root.setOnTouchListener { v, event ->
+            val outside = outsideBody(body.left, body.top, body.right, body.bottom, event.x, event.y)
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downOutside = outside
+                    downOutside
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    val tap = downOutside && outside
+                    downOutside = false
+                    if (tap) {
+                        v.performClick()
+                        onTap()
+                    }
+                    tap
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    downOutside = false
+                    false
+                }
+                else -> downOutside
+            }
+        }
+    }
 
     /** Placement per type, matching the web renderer. */
     private fun gravityFor(type: MessageType): Int = when (type) {

@@ -986,25 +986,8 @@ internal class InAppMessagingManager(
      * name alone; an UNKNOWN operator does NOT match - failing closed, because
      * a typo that silently matched would look like it worked.
      */
-    private fun triggerFilterMatches(trigger: Map<String, Any?>, properties: Map<String, Any?>): Boolean {
-        val attribute = trigger["attribute"] as? String ?: return true
-        val actual = properties[attribute]
-        val expected = trigger["value"]
-        fun num(v: Any?): Double = when (v) {
-            is Number -> v.toDouble()
-            is String -> v.toDoubleOrNull() ?: Double.NaN
-            else -> Double.NaN
-        }
-        return when (trigger["operator"] as? String) {
-            null, "equals", "eq" -> actual?.toString() == expected?.toString()
-            "not_equals", "neq" -> actual?.toString() != expected?.toString()
-            "greater_than", "gt" -> num(actual) > num(expected)
-            "less_than", "lt" -> num(actual) < num(expected)
-            "contains" -> actual?.toString().orEmpty().contains(expected?.toString().orEmpty())
-            "exists" -> actual != null
-            else -> false
-        }
-    }
+    private fun triggerFilterMatches(trigger: Map<String, Any?>, properties: Map<String, Any?>): Boolean =
+        inAppTriggerFilterMatches(trigger, properties)
 
     fun attributesDidChange(keys: Collection<String>) {
         // FAST PATH: a campaign already on this device whose attribute_threshold
@@ -1145,4 +1128,59 @@ internal fun canonicalInAppAction(action: String?): String? = when (action?.trim
     "dismissed", "dismiss", "closed" -> "dismissed"
     "converted", "convert", "conversion" -> "converted"
     else -> null
+}
+
+/**
+ * A trigger's own conditions on the event's properties - the same rules as
+ * the web SDK's inAppTriggerFilterMatches and iOS's triggerFilterMatches:
+ * every entry of `conditions` (the editor's "Property conditions", e.g.
+ * `cart_value` gte 150) must hold, and so must the single
+ * `attribute` / `operator` / `value` condition when there is one. Numbers
+ * compare as numbers; an UNKNOWN operator does NOT match - failing closed.
+ */
+internal fun inAppTriggerFilterMatches(trigger: Map<String, Any?>, properties: Map<String, Any?>): Boolean {
+    (trigger["conditions"] as? List<*>)?.forEach { raw ->
+        val c = raw as? Map<*, *> ?: return@forEach
+        val property = c["property"] as? String
+        if (property.isNullOrEmpty()) return@forEach
+        if (!inAppConditionHolds(c["operator"] as? String, readTriggerProperty(properties, property), c["value"])) return false
+    }
+    val attribute = trigger["attribute"] as? String ?: return true
+    return inAppConditionHolds(trigger["operator"] as? String, properties[attribute], trigger["value"])
+}
+
+/** A property by name, or by a dotted path for a nested one (`cart.total`). */
+private fun readTriggerProperty(properties: Map<String, Any?>, path: String): Any? {
+    if (properties.containsKey(path)) return properties[path]
+    var cur: Any? = properties
+    for (part in path.split('.')) {
+        cur = (cur as? Map<*, *>)?.get(part) ?: return null
+    }
+    return cur
+}
+
+private fun conditionNumber(v: Any?): Double? = when (v) {
+    is Number -> v.toDouble().takeIf { it.isFinite() }
+    is String -> v.trim().takeIf { it.isNotEmpty() }?.toDoubleOrNull()?.takeIf { it.isFinite() }
+    else -> null
+}
+
+internal fun inAppConditionHolds(operator: String?, actual: Any?, expected: Any?): Boolean {
+    val a = conditionNumber(actual)
+    val b = conditionNumber(expected)
+    fun same(): Boolean = if (a != null && b != null) a == b else actual?.toString() == expected?.toString()
+    fun cmp(f: (Double, Double) -> Boolean): Boolean = a != null && b != null && f(a, b)
+    return when (operator) {
+        null, "equals", "eq" -> same()
+        "not_equals", "neq" -> !same()
+        "greater_than", "gt" -> cmp { x, y -> x > y }
+        "gte" -> cmp { x, y -> x >= y }
+        "less_than", "lt" -> cmp { x, y -> x < y }
+        "lte" -> cmp { x, y -> x <= y }
+        "contains" -> actual?.toString().orEmpty().contains(expected?.toString().orEmpty())
+        "not_contains" -> !actual?.toString().orEmpty().contains(expected?.toString().orEmpty())
+        "exists" -> actual != null
+        "not_exists" -> actual == null
+        else -> false
+    }
 }

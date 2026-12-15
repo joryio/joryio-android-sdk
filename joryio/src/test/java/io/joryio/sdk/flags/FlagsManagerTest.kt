@@ -341,6 +341,9 @@ class FlagsManagerTest {
         val (m, server, state) = ready()
         m.getBoolFlag("new_checkout", false)
         assertTrue(waitUntil { server.calls("v1/flags/exposures").size == 1 })
+        // The marks are stored once the server's answer is back, a moment
+        // after the stub has recorded the call (failed on a slow CI runner).
+        assertTrue(waitUntil { state.exposures != null })
         assertNotNull(state.exposures)
         m.clearExposureMarks() // what reset() and identify() of another user call
         assertNull(state.exposures)

@@ -135,7 +135,14 @@ data class InAppCampaign(
             val c = contentPayload ?: return null
             return when (c.kind) {
                 "html" -> c.html?.takeIf { it.isNotBlank() }
-                    ?.let { InAppContent.Html(html = it, css = c.css.orEmpty(), customCode = c.customCode == true) }
+                    ?.let {
+                        InAppContent.Html(
+                            html = it,
+                            css = c.css.orEmpty(),
+                            customCode = c.customCode == true,
+                            backdropDismissible = c.backdropDismissible ?: true,
+                        )
+                    }
 
                 "native" -> c.body?.takeIf { it.isNotBlank() }?.let {
                     InAppContent.Native(
@@ -215,6 +222,7 @@ data class InAppCampaign(
         @SerializedName("imageUrl") val imageUrl: String? = null,
         @SerializedName("buttons") val buttons: List<ButtonPayload>? = null,
         @SerializedName("closeButton") val closeButton: Boolean? = null,
+        /** Both kinds: "Tapping outside closes it" (modal / fullscreen); absent = true. */
         @SerializedName("backdropDismissible") val backdropDismissible: Boolean? = null,
         @SerializedName("style") val style: StylePayload? = null,
     )
@@ -274,8 +282,16 @@ sealed class InAppContent {
      * An HTML document plus its stylesheet, rendered in a WebView.
      * [customCode]: the server marked it as containing custom code; its
      * scripts run only when the app set allowCustomScriptsInAppMessages.
+     * [backdropDismissible]: "Tapping outside closes it" - a tap on the dimmed
+     * backdrop of a modal / fullscreen message closes it. Absent on the wire
+     * means true, as for [Native].
      */
-    data class Html(val html: String, val css: String, val customCode: Boolean = false) : InAppContent()
+    data class Html(
+        val html: String,
+        val css: String,
+        val customCode: Boolean = false,
+        val backdropDismissible: Boolean = true,
+    ) : InAppContent()
 
     /**
      * Structured content the app renders with its OWN views.
